@@ -33,6 +33,29 @@ from lmcache.v1.config_base import (
 
 logger = init_logger(__name__)
 
+KV_HOLE_RECOVERY_REQUEST_CONFIG = "lmcache.enable_kv_hole_recovery"
+
+
+def is_kv_hole_recovery_enabled(
+    config: "LMCacheEngineConfig",
+    request_configs: Optional[dict] = None,
+    *,
+    async_loading: bool = False,
+    use_layerwise: bool = False,
+) -> bool:
+    """Resolve the global capability and an optional per-request override."""
+    if (
+        not getattr(config, "enable_kv_hole_recovery", False)
+        or async_loading
+        or use_layerwise
+    ):
+        return False
+
+    if request_configs is None:
+        return True
+    override = request_configs.get(KV_HOLE_RECOVERY_REQUEST_CONFIG)
+    return override if isinstance(override, bool) else True
+
 
 def _to_hidden_states_retrieve_mode(value: Any) -> str:
     """Normalize hidden_states_retrieve_mode from YAML/env."""
@@ -409,6 +432,11 @@ _CONFIG_DEFINITIONS: dict[str, dict[str, Any]] = {
         "env_converter": str,
     },
     "enable_async_loading": {
+        "type": bool,
+        "default": False,
+        "env_converter": _to_bool,
+    },
+    "enable_kv_hole_recovery": {
         "type": bool,
         "default": False,
         "env_converter": _to_bool,

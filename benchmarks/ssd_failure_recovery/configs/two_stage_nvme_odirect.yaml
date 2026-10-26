@@ -1,0 +1,13 @@
+# Qwen3-8B TP=2 two-stage profiling on the dedicated /data03 NVMe cache.
+chunk_size: 256
+local_cpu: true
+max_local_cpu_size: 8.0
+local_disk: /data03/lmcache-ssd-failure-bench/cache
+max_local_disk_size: 32.0
+store_location: LocalDiskBackend
+retrieve_locations: [LocalDiskBackend]
+enable_kv_hole_recovery: true
+extra_config:
+  use_odirect: true
+  local_cpu.pinned_align_bytes: 4096
+  ssd_failure_fault_spec_path: /data03/lmcache-ssd-failure-bench/control/fault_spec.json

@@ -135,6 +135,10 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
         """Return block IDs that failed to load during the last interval."""
         return self._lmcache_engine.get_block_ids_with_load_errors()
 
+    def get_hole_recovery_plans(self):
+        """Return non-contiguous KV hole recovery plans."""
+        return self._lmcache_engine.get_hole_recovery_plans()
+
     def shutdown(self):
         """
         Shutdown the connector. This is called when the worker process

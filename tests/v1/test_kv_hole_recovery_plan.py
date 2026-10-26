@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: Apache-2.0
+
+from types import SimpleNamespace
+
+import torch
+
+from lmcache.integration.vllm.vllm_v1_adapter import LMCacheConnectorV1Impl
+
+
+def _adapter(block_size: int = 2):
+    adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    adapter.config = SimpleNamespace(
+        enable_kv_hole_recovery=True,
+        enable_async_loading=False,
+    )
+    adapter.use_layerwise = False
+    adapter._block_size = block_size
+    return adapter
+
+
+def test_build_hole_recovery_plan_for_middle_hole_and_suffix():
+    adapter = _adapter()
+    expected = torch.tensor([True, True, True, True, True, True])
+    retrieved = torch.tensor([True, True, False, False, True, True])
+
+    plan = adapter._build_hole_recovery_plan("req", expected, retrieved)
+
+    assert plan is not None
+    assert plan.request_id == "req"
+    assert plan.recoverable_end == 6
+    assert plan.holes == [(2, 4)]
+    assert plan.loaded_ranges == [(4, 6)]
+
+
+def test_build_hole_recovery_plan_ignores_tail_miss():
+    adapter = _adapter()
+    expected = torch.tensor([True, True, True, True, True, True])
+    retrieved = torch.tensor([True, True, True, True, False, False])
+
+    plan = adapter._build_hole_recovery_plan("req", expected, retrieved)
+
+    assert plan is None
+
+
+def test_build_hole_recovery_plan_requires_block_alignment():
+    adapter = _adapter(block_size=4)
+    expected = torch.tensor([True, True, True, True, True, True])
+    retrieved = torch.tensor([True, True, False, False, True, True])
+
+    plan = adapter._build_hole_recovery_plan("req", expected, retrieved)
+
+    assert plan is None
+
+
+def test_build_hole_recovery_plan_for_alternating_holes():
+    adapter = _adapter(block_size=2)
+    expected = torch.ones(10, dtype=torch.bool)
+    retrieved = torch.tensor(
+        [True, True, False, False, True, True, False, False, True, True]
+    )
+
+    plan = adapter._build_hole_recovery_plan("req", expected, retrieved)
+
+    assert plan is not None
+    assert plan.recoverable_end == 10
+    assert plan.holes == [(2, 4), (6, 8)]
+    assert plan.loaded_ranges == [(4, 6), (8, 10)]
+
+
+def test_build_hole_recovery_plan_excludes_alternating_tail_miss():
+    adapter = _adapter(block_size=2)
+    expected = torch.ones(8, dtype=torch.bool)
+    retrieved = torch.tensor([True, True, False, False, True, True, False, False])
+
+    plan = adapter._build_hole_recovery_plan("req", expected, retrieved)
+
+    assert plan is not None
+    assert plan.recoverable_end == 6
+    assert plan.holes == [(2, 4)]
+    assert plan.loaded_ranges == [(4, 6)]
+
+
+def test_request_override_disables_hole_recovery_plan():
+    adapter = _adapter()
+    expected = torch.ones(6, dtype=torch.bool)
+    retrieved = torch.tensor([True, True, False, False, True, True])
+
+    plan = adapter._build_hole_recovery_plan(
+        "req",
+        expected,
+        retrieved,
+        {"lmcache.enable_kv_hole_recovery": False},
+    )
+
+    assert plan is None

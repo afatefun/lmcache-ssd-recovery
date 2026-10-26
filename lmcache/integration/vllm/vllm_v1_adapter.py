@@ -21,6 +21,7 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.outputs import KVHoleRecoveryPlan
 from vllm.v1.request import RequestStatus
 from vllm.version import __version__ as VLLM_VERSION
 import torch
@@ -43,7 +44,7 @@ from lmcache.observability import LMCStatsMonitor, PrometheusLogger
 from lmcache.utils import CacheStoreEvent, _lmcache_nvtx_annotate, cdiv
 from lmcache.v1.cache_engine import LMCacheEngine
 from lmcache.v1.compute.blend import LMCBlenderBuilder
-from lmcache.v1.config import LMCacheEngineConfig
+from lmcache.v1.config import LMCacheEngineConfig, is_kv_hole_recovery_enabled
 from lmcache.v1.config_base import validate_and_set_config_value
 from lmcache.v1.manager import LMCacheManager
 
@@ -587,6 +588,7 @@ class LMCacheConnectorV1Impl:
             )
         )
         self._invalid_block_ids: set[int] = set()
+        self._hole_recovery_plans: list[KVHoleRecoveryPlan] = []
 
     def _check_legacy_register_kv_caches(self) -> None:
         """Check for legacy connector without register_kv_caches implementation."""
@@ -879,13 +881,116 @@ class LMCacheConnectorV1Impl:
                     """
                     Report failed block IDs in case of partial failure.
                     """
-                    missing_blocks = self.record_failed_blocks(
+                    expected_mask = token_mask[:lmcache_cached_tokens]
+                    recovery_plan = self._build_hole_recovery_plan(
                         request.req_id,
-                        token_mask[:lmcache_cached_tokens],
+                        expected_mask,
                         ret_token_mask,
-                        slot_mapping[:lmcache_cached_tokens],
+                        request.request_configs,
                     )
+                    if recovery_plan is not None:
+                        self._hole_recovery_plans.append(recovery_plan)
+                        hole_mask = torch.zeros_like(ret_token_mask, dtype=torch.bool)
+                        for start, end in recovery_plan.holes:
+                            hole_mask[start:end] = expected_mask[start:end]
+                        missing_blocks = self.record_failed_blocks(
+                            request.req_id,
+                            expected_mask,
+                            expected_mask & ~hole_mask,
+                            slot_mapping[:lmcache_cached_tokens],
+                        )
+                    else:
+                        missing_blocks = self.record_failed_blocks(
+                            request.req_id,
+                            expected_mask,
+                            ret_token_mask,
+                            slot_mapping[:lmcache_cached_tokens],
+                        )
                     self._invalid_block_ids.update(missing_blocks)
+
+    def _mask_ranges(
+        self, mask: torch.Tensor, value: bool, end: int
+    ) -> list[tuple[int, int]]:
+        ranges: list[tuple[int, int]] = []
+        in_range = False
+        range_start = 0
+        for idx in range(end):
+            curr = bool(mask[idx].item()) == value
+            if curr and not in_range:
+                range_start = idx
+                in_range = True
+            elif not curr and in_range:
+                ranges.append((range_start, idx))
+                in_range = False
+        if in_range:
+            ranges.append((range_start, end))
+        return ranges
+
+    def _build_hole_recovery_plan(
+        self,
+        request_id: str,
+        expected_mask: torch.Tensor,
+        ret_mask: torch.Tensor,
+        request_configs: Optional[dict] = None,
+    ) -> Optional[KVHoleRecoveryPlan]:
+        if not is_kv_hole_recovery_enabled(
+            self.config,
+            request_configs,
+            async_loading=self.config.enable_async_loading,
+            use_layerwise=self.use_layerwise,
+        ):
+            return None
+        if expected_mask.numel() == 0 or ret_mask.numel() == 0:
+            return None
+
+        expected = expected_mask.to(device="cpu", dtype=torch.bool)
+        retrieved = ret_mask.to(device="cpu", dtype=torch.bool)
+        if expected.shape[0] != retrieved.shape[0]:
+            return None
+
+        loaded = expected & retrieved
+        if not torch.any(loaded):
+            return None
+        loaded_indices = torch.nonzero(loaded, as_tuple=False).view(-1)
+        recoverable_end = int(loaded_indices[-1].item()) + 1
+        missing = expected & ~retrieved
+        has_hole_before_suffix = False
+        seen_missing = False
+        for idx in range(recoverable_end):
+            if not bool(expected[idx].item()):
+                continue
+            if bool(missing[idx].item()):
+                seen_missing = True
+            elif seen_missing and bool(loaded[idx].item()):
+                has_hole_before_suffix = True
+                break
+        if not has_hole_before_suffix:
+            return None
+
+        hole_mask = expected & ~retrieved
+        hole_ranges = self._mask_ranges(hole_mask, True, recoverable_end)
+        loaded_ranges = self._mask_ranges(loaded, True, recoverable_end)
+        loaded_ranges = [r for r in loaded_ranges if r[0] >= hole_ranges[0][1]]
+        if not hole_ranges or not loaded_ranges:
+            return None
+
+        for start, end in hole_ranges + loaded_ranges:
+            if start % self._block_size != 0 or end % self._block_size != 0:
+                logger.warning(
+                    "Request %s has non block-aligned KV hole recovery range "
+                    "[%d, %d); falling back to contiguous recompute.",
+                    request_id,
+                    start,
+                    end,
+                )
+                return None
+
+        return KVHoleRecoveryPlan(
+            request_id=request_id,
+            recoverable_end=recoverable_end,
+            holes=hole_ranges,
+            loaded_ranges=loaded_ranges,
+        )
 
     def record_failed_blocks(
         self,
@@ -1337,6 +1442,11 @@ class LMCacheConnectorV1Impl:
         invalid_blocks = self._invalid_block_ids.copy()
         self._invalid_block_ids.clear()
         return invalid_blocks
+
+    def get_hole_recovery_plans(self) -> list[KVHoleRecoveryPlan]:
+        plans = self._hole_recovery_plans.copy()
+        self._hole_recovery_plans.clear()
+        return plans
 
     @_lmcache_nvtx_annotate
     def shutdown(self):

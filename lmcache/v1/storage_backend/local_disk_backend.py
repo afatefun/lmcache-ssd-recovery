@@ -4,6 +4,8 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 import asyncio
+import hashlib
+import json
 import os
 import threading
 import time
@@ -170,6 +172,22 @@ class LocalDiskBackend(StorageBackendInterface):
             self.use_odirect = config.extra_config.get("use_odirect", False)
         logger.info("Using O_DIRECT for disk I/O: %s", self.use_odirect)
 
+        self._fault_spec_path = None
+        self._fault_spec_mtime: Optional[float] = None
+        self._fault_spec: dict[str, Any] = {}
+        self._fault_read_counter = 0
+        self._fault_key_ordinals: dict[str, int] = {}
+        self._fault_key_request_indices: dict[str, int] = {}
+        self._fault_key_request_lengths: dict[str, int] = {}
+        self._fault_lock = threading.Lock()
+        if config.extra_config is not None:
+            fault_spec_path = config.extra_config.get("ssd_failure_fault_spec_path")
+            if fault_spec_path:
+                self._fault_spec_path = str(fault_spec_path)
+            inline_fault_spec = config.extra_config.get("ssd_failure_fault_spec")
+            if isinstance(inline_fault_spec, dict):
+                self._fault_spec = inline_fault_spec
+
         thread_count = config.get_extra_config_value(
             "disk_io_threads", _DEFAULT_THREAD_COUNT
         )
@@ -228,10 +246,32 @@ class LocalDiskBackend(StorageBackendInterface):
             if key not in self.dict:
                 return False
             if pin:
+                key_string = key.to_string()
+                with self._fault_lock:
+                    self._fault_key_request_indices.setdefault(
+                        key_string, len(self.keys_in_request)
+                    )
                 self.dict[key].pin()
                 # vllm lookup sets pin to True
                 self.keys_in_request.append(key)
+                with self._fault_lock:
+                    request_len = len(self.keys_in_request)
+                    for request_key in self.keys_in_request:
+                        self._fault_key_request_lengths.setdefault(
+                            request_key.to_string(), request_len
+                        )
             return True
+
+    def register_fault_request_chunks(
+        self,
+        assignments: Sequence[tuple[CacheEngineKey, int, int]],
+    ) -> None:
+        """Record stable request-local positions for benchmark fault matching."""
+        with self._fault_context():
+            for key, chunk_index, request_len in assignments:
+                key_string = key.to_string()
+                self._fault_key_request_indices[key_string] = chunk_index
+                self._fault_key_request_lengths[key_string] = request_len
 
     def touch_cache(self):
         # flip the order of the keys in the request
@@ -575,7 +615,9 @@ class LocalDiskBackend(StorageBackendInterface):
 
         try:
             buffer = memory_obj.byte_array
-            self.read_file(key, buffer, path)
+            if not self.read_file(key, buffer, path):
+                memory_obj.ref_count_down()
+                return None
 
             # Recover metadata (mirrors load_bytes_from_disk).
             with self.disk_lock:
@@ -736,9 +778,15 @@ class LocalDiskBackend(StorageBackendInterface):
 
         logger.debug("Executing `async_load_bytes` from disk.")
         # TODO (Jiayi): handle the case where loading fails.
+        loaded_mem_objs: list[MemoryObj] = []
         for path, key, mem_obj in zip(paths, keys, memory_objs, strict=False):
             buffer = mem_obj.byte_array
-            self.read_file(key, buffer, path)
+            if not self.read_file(key, buffer, path):
+                mem_obj.ref_count_down()
+                with self.disk_lock:
+                    if key in self.dict:
+                        self.dict[key].unpin()
+                continue
 
             # TODO(Jiayi): Please recover the metadata in a more
             # elegant way in the future.
@@ -748,7 +796,9 @@ class LocalDiskBackend(StorageBackendInterface):
             with self.disk_lock:
                 self.dict[key].unpin()
 
-        return memory_objs
+            loaded_mem_objs.append(mem_obj)
+
+        return loaded_mem_objs
 
     def load_bytes_from_disk(
         self,
@@ -766,7 +816,9 @@ class LocalDiskBackend(StorageBackendInterface):
         assert memory_obj is not None, "Memory allocation failed during disk load."
 
         buffer = memory_obj.byte_array
-        self.read_file(key, buffer, path)
+        if not self.read_file(key, buffer, path):
+            memory_obj.ref_count_down()
+            return None
 
         # TODO(Jiayi): Please recover the metadata in a more
         # elegant way in the future.
@@ -778,13 +830,22 @@ class LocalDiskBackend(StorageBackendInterface):
     def write_file(self, buffer, path):
         start_time = time.time()
         size = len(buffer)
-        if size % self.os_disk_bs != 0 or not self.use_odirect:
+        if self.use_odirect and size % self.os_disk_bs != 0:
+            raise RuntimeError(
+                f"O_DIRECT write size {size} is not aligned to "
+                f"filesystem block size {self.os_disk_bs}"
+            )
+        if not self.use_odirect:
             with open(path, "wb") as f:
                 f.write(buffer)
         else:
             fd = os.open(path, os.O_CREAT | os.O_WRONLY | os.O_DIRECT, 0o644)
-            os.write(fd, buffer)
-            os.close(fd)
+            try:
+                written = os.write(fd, buffer)
+            finally:
+                os.close(fd)
+            if written != size:
+                raise OSError(f"short O_DIRECT write: expected {size}, wrote {written}")
         disk_write_time = time.time() - start_time
         if disk_write_time > 0:
             logger.debug(
@@ -795,32 +856,183 @@ class LocalDiskBackend(StorageBackendInterface):
         else:
             logger.debug("Disk write size: %s bytes", size)
 
+    def _load_fault_spec(self) -> dict[str, Any]:
+        if self._fault_spec_path is None:
+            return self._fault_spec
+        try:
+            stat = os.stat(self._fault_spec_path)
+        except FileNotFoundError:
+            self._fault_spec_mtime = None
+            self._fault_spec = {}
+            return self._fault_spec
+        if self._fault_spec_mtime == stat.st_mtime:
+            return self._fault_spec
+        try:
+            with open(self._fault_spec_path) as f:
+                loaded_spec = json.load(f)
+        except Exception as e:
+            logger.warning(
+                "Failed to load SSD failure fault spec %s: %s",
+                self._fault_spec_path,
+                e,
+            )
+            loaded_spec = {}
+        self._fault_spec_mtime = stat.st_mtime
+        self._fault_spec = loaded_spec if isinstance(loaded_spec, dict) else {}
+        return self._fault_spec
+
+    def _fault_context(self):
+        lock = getattr(self, "_fault_lock", None)
+        return lock if lock is not None else nullcontext()
+
+    def _should_inject_read_failure(self, key: CacheEngineKey) -> bool:
+        spec = self._load_fault_spec()
+        if not spec or not spec.get("enabled", False):
+            return False
+
+        key_string = key.to_string()
+        chunk_hash = str(key.chunk_hash)
+
+        fail_chunk_hashes = {str(v) for v in spec.get("fail_chunk_hashes", [])}
+        if chunk_hash in fail_chunk_hashes:
+            return True
+
+        fail_key_substrings = [str(v) for v in spec.get("fail_key_substrings", [])]
+        if any(substr in key_string for substr in fail_key_substrings):
+            return True
+
+        raw_fail_chunk_indices = [int(v) for v in spec.get("fail_chunk_indices", [])]
+        if raw_fail_chunk_indices:
+            with self._fault_context():
+                request_indices = getattr(self, "_fault_key_request_indices", {})
+                request_lengths = getattr(self, "_fault_key_request_lengths", {})
+                chunk_index = request_indices.get(key_string)
+                request_len = request_lengths.get(
+                    key_string, len(getattr(self, "keys_in_request", []))
+                )
+            fail_chunk_indices = {
+                index if index >= 0 else request_len + index
+                for index in raw_fail_chunk_indices
+            }
+            if chunk_index in fail_chunk_indices:
+                return True
+
+        raw_modulo = spec.get("fail_chunk_index_modulo")
+        if raw_modulo is not None:
+            try:
+                modulo = int(raw_modulo)
+                remainder = int(spec.get("fail_chunk_index_remainder", 0))
+            except (TypeError, ValueError):
+                modulo = 0
+                remainder = 0
+            with self._fault_context():
+                chunk_index = getattr(self, "_fault_key_request_indices", {}).get(
+                    key_string
+                )
+            if (
+                modulo > 0
+                and 0 <= remainder < modulo
+                and chunk_index is not None
+                and chunk_index % modulo == remainder
+            ):
+                return True
+
+        with self._fault_context():
+            self._fault_read_counter += 1
+            read_counter = self._fault_read_counter
+        fail_read_indices = {int(v) for v in spec.get("fail_read_indices", [])}
+        if read_counter in fail_read_indices:
+            return True
+
+        with self._fault_context():
+            key_ordinals = getattr(self, "_fault_key_ordinals", {})
+            if key_string not in key_ordinals:
+                key_ordinals[key_string] = len(key_ordinals)
+                self._fault_key_ordinals = key_ordinals
+            key_ordinal = key_ordinals[key_string]
+        fail_key_ordinals = {int(v) for v in spec.get("fail_key_ordinals", [])}
+        if key_ordinal in fail_key_ordinals:
+            return True
+
+        fail_rate = float(spec.get("fail_rate", 0.0) or 0.0)
+        if fail_rate <= 0:
+            return False
+        if fail_rate >= 1:
+            return True
+        seed = int(spec.get("seed", 0) or 0)
+        digest = hashlib.sha256(f"{seed}:{key_string}".encode()).digest()
+        value = int.from_bytes(digest[:8], "big") / float(1 << 64)
+        return value < fail_rate
+
     @_lmcache_nvtx_annotate
-    def read_file(self, key, buffer, path):
+    def read_file(self, key, buffer, path) -> bool:
+        tp_rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
+            else int(os.environ.get("LOCAL_RANK", "-1"))
+        )
+        io_mode = "odirect" if self.use_odirect else "buffered"
+        if self._should_inject_read_failure(key):
+            logger.warning("Injected SSD read failure for key %s", key)
+            if self._fault_spec_path is not None:
+                logger.info(
+                    "SSD_BENCH_READ status=injected_failure bytes=0 seconds=0 "
+                    "io_mode=%s tp_rank=%d key=%s",
+                    io_mode,
+                    tp_rank,
+                    key,
+                )
+            return False
+
         start_time = time.time()
         size = len(buffer)
         fblock_aligned = size % self.os_disk_bs == 0
         if not fblock_aligned and self.use_odirect:
-            logger.warning(
-                "Cannot use O_DIRECT for this file, "
-                "size is not aligned to disk block size."
+            raise RuntimeError(
+                f"O_DIRECT read size {size} is not aligned to "
+                f"filesystem block size {self.os_disk_bs}"
             )
 
         try:
-            if not fblock_aligned or not self.use_odirect:
+            if not self.use_odirect:
                 with open(path, "rb") as f:
-                    f.readinto(buffer)
+                    bytes_read = f.readinto(buffer)
             else:
                 fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
                 with os.fdopen(fd, "rb", buffering=0) as fdo:
-                    fdo.readinto(buffer)
+                    bytes_read = fdo.readinto(buffer)
         except FileNotFoundError:
             logger.warning("File not found on disk: %s", path)
             if self.dict.get(key, None):
                 self.dict.pop(key)
-            return
+            return False
+        except OSError:
+            logger.exception(
+                "SSD_BENCH_READ status=error bytes=0 seconds=0 "
+                "io_mode=%s tp_rank=%d key=%s",
+                io_mode,
+                tp_rank,
+                key,
+            )
+            raise
+
+        if bytes_read != size:
+            raise OSError(
+                f"short {io_mode} read for {path}: expected {size}, "
+                f"read {bytes_read}"
+            )
 
         disk_read_time = time.time() - start_time
+        if self._fault_spec_path is not None:
+            logger.info(
+                "SSD_BENCH_READ status=success bytes=%d seconds=%.9f "
+                "io_mode=%s tp_rank=%d key=%s",
+                size,
+                disk_read_time,
+                io_mode,
+                tp_rank,
+                key,
+            )
         if disk_read_time > 0:
             logger.debug(
                 "Disk read size: %s bytes, Bandwidth: %.2f MB/s",
@@ -829,6 +1041,7 @@ class LocalDiskBackend(StorageBackendInterface):
             )
         else:
             logger.debug("Disk read size: %s bytes", size)
+        return True
 
     def get_allocator_backend(self) -> LocalCPUBackend:
         return self.local_cpu_backend

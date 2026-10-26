@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 import asyncio
 import gc
 import multiprocessing
+import os
 import time
 
 # Third Party
@@ -39,7 +40,7 @@ from lmcache.utils import (
     compress_slot_mapping,
     convert_tokens_to_list,
 )
-from lmcache.v1.config import LMCacheEngineConfig
+from lmcache.v1.config import LMCacheEngineConfig, is_kv_hole_recovery_enabled
 from lmcache.v1.event_manager import EventManager, EventStatus, EventType
 from lmcache.v1.gpu_connector.gpu_connectors import GPUConnectorInterface
 from lmcache.v1.gpu_connector.utils import assert_layerwise_gpu_connector
@@ -817,6 +818,7 @@ class LMCacheEngine:
         req_id = self._get_req_id(kwargs)
 
         tot_kv_size = 0
+        gpu_load_time = 0.0
 
         if mask is not None:
             num_required_tokens = torch.sum(mask).item()
@@ -846,12 +848,22 @@ class LMCacheEngine:
                         **kwargs,
                     )
                 else:
-                    reordered_chunks, tot_kv_size = self._process_tokens_internal(
-                        tokens,
-                        mask,
-                        ret_mask,
-                        **kwargs,
-                    )
+                    if self._kv_hole_recovery_enabled(kwargs.get("request_configs")):
+                        reordered_chunks, tot_kv_size = (
+                            self._process_tokens_internal_non_contiguous(
+                                tokens,
+                                mask,
+                                ret_mask,
+                                **kwargs,
+                            )
+                        )
+                    else:
+                        reordered_chunks, tot_kv_size = self._process_tokens_internal(
+                            tokens,
+                            mask,
+                            ret_mask,
+                            **kwargs,
+                        )
 
         if self.save_only_first_rank:
             with retrieve_stats.profile_broadcast():
@@ -907,9 +919,11 @@ class LMCacheEngine:
                 else:
                     memory_objs_for_togpu = list(memory_objs)
                 try:
+                    gpu_load_start = time.perf_counter()
                     self.gpu_connector.batched_to_gpu(
                         memory_objs_for_togpu, list(starts), list(ends), **kwargs
                     )
+                    gpu_load_time = time.perf_counter() - gpu_load_start
                 finally:
                     # Release GPU substitute references so the temporary
                     # buffers can be freed; original memory_objs in
@@ -955,6 +969,12 @@ class LMCacheEngine:
         # need_to_load: 512 - 288 = 224 tokens
         # retrieved: 256 tokens
         if not self._is_passive():
+            tp_rank = (
+                torch.distributed.get_rank()
+                if torch.distributed.is_available()
+                and torch.distributed.is_initialized()
+                else os.environ.get("LOCAL_RANK", "-1")
+            )
             logger.info(
                 "[req_id=%s] Retrieved %d out of %d required tokens "
                 "(from %d total tokens). size: %.4f gb, "
@@ -966,6 +986,19 @@ class LMCacheEngine:
                 tot_kv_size / 1024**3,
                 onload_time * 1000,
                 tot_kv_size / onload_time / 1024**3 if onload_time > 0 else 0,
+            )
+            logger.info(
+                "KV_BENCH_RETRIEVE req_id=%s retrieved_tokens=%d "
+                "required_tokens=%d total_tokens=%d gpu_load_bytes=%d "
+                "retrieve_seconds=%.9f gpu_load_seconds=%.9f tp_rank=%s",
+                req_id,
+                retrieved_tokens,
+                num_required_tokens,
+                len(tokens),
+                tot_kv_size,
+                onload_time,
+                gpu_load_time,
+                tp_rank,
             )
         return ret_mask
 
@@ -1126,6 +1159,49 @@ class LMCacheEngine:
 
         yield ret_mask
 
+    def _kv_hole_recovery_enabled(self, request_configs: Optional[dict] = None) -> bool:
+        return is_kv_hole_recovery_enabled(
+            self.config,
+            request_configs,
+            async_loading=self.async_loading,
+            use_layerwise=self.use_layerwise,
+        )
+
+    def _lookup_non_contiguous(
+        self,
+        chunk_info_list,
+        search_range,
+        lookup_id: Optional[str],
+        pin: bool,
+    ) -> int:
+        assert self.storage_manager is not None
+        located_chunks = self.storage_manager.get_chunk_locations(
+            chunk_info_list,
+            search_range=search_range,
+            pin=pin,
+        )
+        if pin and lookup_id is not None:
+            for key, _start, _end, location in located_chunks:
+                if location is not None:
+                    self.lookup_pins[lookup_id][location].append(key)
+
+        prefix_end = 0
+        recoverable_end = 0
+        seen_hole = False
+        has_suffix_after_hole = False
+        for _key, _start, end, location in located_chunks:
+            if location is None:
+                seen_hole = True
+                continue
+            if seen_hole:
+                has_suffix_after_hole = True
+                recoverable_end = end
+            else:
+                prefix_end = end
+                recoverable_end = end
+
+        return recoverable_end if has_suffix_after_hole else prefix_end
+
     @_lmcache_nvtx_annotate
     def lookup(
         self,
@@ -1219,11 +1295,26 @@ class LMCacheEngine:
                 keys = []
                 for chunk_info in chunk_info_iterator:
                     assert isinstance(chunk_info[2], CacheEngineKey)
-                    start, end, _ = chunk_info
-                    chunk_info_list.append(chunk_info)
+                    start, end, key = chunk_info
+                    chunk_info_list.append((key, start, end))
                     # chunk_info contains (start, end, key)
                     # chunk_info[2] is the key
-                    keys.append(chunk_info[2])
+                    keys.append(key)
+                self.storage_manager.register_fault_request_chunks(
+                    chunk_info_list, search_range
+                )
+                if self._kv_hole_recovery_enabled(request_configs):
+                    if pin:
+                        assert lookup_id is not None, (
+                            "lookup_id is required when pin is True"
+                        )
+                    return self._lookup_non_contiguous(
+                        chunk_info_list,
+                        search_range,
+                        lookup_id,
+                        pin,
+                    )
+
                 # hit chunks by prefix matching
                 hit_chunks, block_mapping = self.storage_manager.batched_contains(
                     keys, search_range, pin
@@ -1705,6 +1796,74 @@ class LMCacheEngine:
 
         return chunks, tot_kv_size
 
+    def _process_tokens_internal_non_contiguous(
+        self,
+        tokens,
+        mask,
+        ret_mask,
+        **kwargs,
+    ) -> ProcessTokensInternalResult:
+        assert self.storage_manager is not None
+
+        request_configs = kwargs.get("request_configs")
+        if request_configs is not None and len(request_configs) != 0:
+            assert isinstance(request_configs, dict)
+
+        chunk_infos = []
+        for start, end, key in self.token_database.process_tokens(
+            tokens=tokens,
+            mask=mask,
+            request_configs=request_configs,
+        ):
+            assert isinstance(key, CacheEngineKey)
+            chunk_infos.append((key, start, end))
+
+        self.storage_manager.register_fault_request_chunks(
+            chunk_infos, self.retrieve_locations
+        )
+        located_chunks = self.storage_manager.get_chunk_locations(
+            chunk_infos, search_range=self.retrieve_locations
+        )
+        reordered_chunks: List[ProcessedChunk] = []
+        tot_kv_size = 0
+        first_missing_start: Optional[int] = None
+        loaded_after_missing = False
+
+        for key, start, end, location in located_chunks:
+            memory_obj = None
+            if location is not None:
+                memory_obj = self.storage_manager.get(key, location=location)
+
+            if memory_obj is None:
+                logger.warning(
+                    "The cache block is missing or can't be retrieved during "
+                    "hole recovery lookup"
+                )
+                if first_missing_start is None:
+                    first_missing_start = start
+                continue
+
+            if first_missing_start is not None:
+                loaded_after_missing = True
+            reordered_chunks.append((key, memory_obj, start, end))
+            tot_kv_size += memory_obj.get_size()
+            ret_mask[start:end] = True
+
+        if first_missing_start is None or loaded_after_missing:
+            return reordered_chunks, tot_kv_size
+
+        # No suffix survived after the first miss: preserve the old contiguous
+        # prefix behavior and drop any defensive tail objects.
+        ret_mask[first_missing_start:] = False
+        kept_chunks: List[ProcessedChunk] = []
+        for key, memory_obj, start, end in reordered_chunks:
+            if end <= first_missing_start:
+                kept_chunks.append((key, memory_obj, start, end))
+            else:
+                tot_kv_size -= memory_obj.get_size()
+                memory_obj.ref_count_down()
+        return kept_chunks, tot_kv_size
+
     def _process_tokens_internal(
         self,
         tokens,
@@ -1738,6 +1897,10 @@ class LMCacheEngine:
         ):
             assert isinstance(key, CacheEngineKey)
             chunk_infos.append((key, start, end))
+
+        self.storage_manager.register_fault_request_chunks(
+            chunk_infos, self.retrieve_locations
+        )
 
         # block_mapping: location -> [(CacheEngineKey, start, end)]
         if (

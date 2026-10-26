@@ -999,6 +999,7 @@ class StorageManager:
             pin_in_backend = pin if backend_name != "PDBackend" else False
 
             hit_chunks = backend.batched_contains(keys, pin_in_backend)
+
             if hit_chunks == 0:
                 continue
             block_mapping[backend_name] = keys[:hit_chunks]
@@ -1008,6 +1009,45 @@ class StorageManager:
             keys = keys[hit_chunks:]
 
         return total_hit_chunks, block_mapping
+
+    def get_chunk_locations(
+        self,
+        chunk_infos: List[Tuple[CacheEngineKey, int, int]],
+        search_range: Optional[List[str]] = None,
+        pin: bool = False,
+    ) -> List[Tuple[CacheEngineKey, int, int, Optional[str]]]:
+        """Return per-chunk backend locations without enforcing prefix hits.
+
+        This is used by SSD hole recovery where a later chunk may still be
+        readable even if an earlier SSD-backed chunk failed or disappeared.
+        """
+        located_chunks: List[Tuple[CacheEngineKey, int, int, Optional[str]]] = []
+        for key, start, end in chunk_infos:
+            location = self.contains(key, search_range=search_range, pin=pin)
+            located_chunks.append((key, start, end, location))
+        return located_chunks
+
+    def register_fault_request_chunks(
+        self,
+        chunk_infos: List[Tuple[CacheEngineKey, int, int]],
+        search_range: Optional[List[str]] = None,
+    ) -> None:
+        """Register request-local chunk positions with fault-aware backends.
+
+        The benchmark fault injector matches chunk indices within a request.
+        Registering the complete list up front keeps those indices stable when
+        lookups from multiple requests are interleaved.
+        """
+        assignments = [
+            (key, index, len(chunk_infos))
+            for index, (key, _start, _end) in enumerate(chunk_infos)
+        ]
+        for _backend_name, backend in self.get_active_storage_backends(
+            search_range=search_range
+        ):
+            register = getattr(backend, "register_fault_request_chunks", None)
+            if callable(register):
+                register(assignments)
 
     def get_block_mapping(
         self, chunk_infos: List[Tuple[CacheEngineKey, int, int]]
