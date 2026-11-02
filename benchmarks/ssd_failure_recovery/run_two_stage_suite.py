@@ -7,16 +7,22 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
-import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from run_consistent_matrix import (
+    atomic_publish,
+    validate_batched_preflight,
+    validate_direct_result,
+)
 from run_matrix import (
     SERVER_ENV_OVERRIDES,
     build_server_environment,
     default_server_command,
+    run_batched_ranged_preflight,
     run_preflight,
     run_profile_once,
     stop_process_group,
@@ -30,11 +36,15 @@ from summarize_results import format_markdown, summarize_paths
 SCENARIOS = {
     "one-hole": {
         "fault_pattern": "middle",
-        "output_dir": Path("Benchmark/results/one-hole_recover_qwen3_8b"),
+        "result_root": Path(
+            "Benchmark/results/parallel_two_request/one-hole_recover_qwen3_8b"
+        ),
     },
     "raid0": {
         "fault_pattern": "raid0_even",
-        "output_dir": Path("Benchmark/results/raid0_recover_qwen3_8b"),
+        "result_root": Path(
+            "Benchmark/results/parallel_two_request/raid0_recover_qwen3_8b"
+        ),
     },
 }
 
@@ -53,59 +63,23 @@ def build_suite_schedule(repeats: int) -> list[tuple[int, str, str]]:
     return schedule
 
 
-def _atomic_copy(source: Path, destination: Path) -> None:
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=destination.parent, delete=False) as temp:
-        temporary = Path(temp.name)
-    try:
-        shutil.copy2(source, temporary)
-        os.replace(temporary, destination)
-    finally:
-        temporary.unlink(missing_ok=True)
-
-
-def _validate_direct_profile(path: Path) -> None:
+def validate_decode_profile(path: Path) -> None:
     payload = json.loads(path.read_text())
-    metrics = payload["recovery_metrics"]
-    modes = metrics.get("disk_io_modes") or {}
-    proc_read_bytes = int((payload.get("proc_io_delta") or {}).get("read_bytes", 0))
-    if metrics.get("disk_read_errors", 0):
-        raise RuntimeError(f"direct I/O errors were recorded in {path}")
-    if metrics.get("disk_successful_reads", 0) <= 0 or modes.get("odirect", 0) <= 0:
-        raise RuntimeError(f"no successful O_DIRECT reads were recorded in {path}")
-    if modes.get("buffered", 0):
-        raise RuntimeError(f"buffered reads were recorded in direct mode: {path}")
-    if proc_read_bytes <= 0:
-        raise RuntimeError(f"no physical process read bytes were recorded in {path}")
-    if not metrics.get("profile_steps"):
-        raise RuntimeError(f"no recovery profile steps were recorded in {path}")
-    if metrics.get("profile_missing_worker_steps"):
-        raise RuntimeError(f"missing TP worker timings in {path}")
-
-
-def _promote_scenario(staging: Path, canonical: Path) -> None:
-    (canonical / "results").mkdir(parents=True, exist_ok=True)
-    (canonical / "logs").mkdir(parents=True, exist_ok=True)
-    for pattern in ("*-two_stage-r*.json", "*-two_stage-r*.log"):
-        target_dir = canonical / ("results" if pattern.endswith("json") else "logs")
-        for path in target_dir.glob(pattern):
-            path.unlink()
-    for legacy in canonical.glob("*two_stage*"):
-        if legacy.is_file():
-            legacy.unlink()
-    for directory in ("results", "logs"):
-        for source in (staging / directory).iterdir():
-            _atomic_copy(source, canonical / directory / source.name)
-    for name in (
-        "summary.json",
-        "summary.md",
-        "manifest.json",
-        "preflight.json",
-        "server.log",
-    ):
-        source = staging / name
-        if source.exists():
-            _atomic_copy(source, canonical / name)
+    metrics = payload.get("recovery_metrics", {})
+    decode = metrics.get("profile_timings_by_phase", {}).get("decode", {})
+    round_wall = decode.get("round_wall_ms", {})
+    forward = decode.get("forward_cuda_ms", {})
+    if int(round_wall.get("count", 0)) <= 0:
+        raise RuntimeError(f"decode EngineCore profile is missing from {path}")
+    if int(forward.get("count", 0)) != int(round_wall.get("count", 0)):
+        raise RuntimeError(
+            "decode worker/EngineCore profile count mismatch in "
+            f"{path}: worker={forward.get('count', 0)}, "
+            f"engine={round_wall.get('count', 0)}"
+        )
+    missing = metrics.get("profile_missing_worker_steps", [])
+    if missing:
+        raise RuntimeError(f"decode profile has missing TP worker steps: {missing}")
 
 
 def main() -> None:
@@ -131,7 +105,32 @@ def main() -> None:
     parser.add_argument("--concurrency", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--limit", type=int, default=6)
+    parser.add_argument("--result-name", default="batched_recover")
+    parser.add_argument(
+        "--output-root",
+        type=Path,
+        default=None,
+        help=(
+            "publish as <output-root>/<result-name>/<scenario>; when omitted, "
+            "preserve the canonical per-scenario result layout"
+        ),
+    )
+    parser.add_argument(
+        "--ranged-forward-impl",
+        choices=("generic", "model"),
+        default="generic",
+    )
+    parser.add_argument(
+        "--profile-decode",
+        action="store_true",
+        help=(
+            "record every ordinary decode step, including worker CUDA time; "
+            "disabled by default to keep the serving path unchanged"
+        ),
+    )
     args = parser.parse_args()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", args.result_name):
+        raise ValueError("result-name must be a single safe directory name")
 
     cache_dir = args.cache_dir.resolve()
     expected_parent = Path("/data03/lmcache-ssd-failure-bench").resolve()
@@ -141,8 +140,10 @@ def main() -> None:
     cache_dir.mkdir(parents=True)
     args.fault_spec_path.parent.mkdir(parents=True, exist_ok=True)
 
-    output_root = Path("Benchmark/results")
-    staging_root = output_root / ".two_stage_odirect_staging"
+    output_root = args.output_root or Path(
+        "Benchmark/results/parallel_two_request"
+    )
+    staging_root = output_root / f".{args.result_name}_staging"
     shutil.rmtree(staging_root, ignore_errors=True)
     staging_root.mkdir(parents=True)
     staging_dirs = {name: staging_root / name for name in SCENARIOS}
@@ -150,14 +151,18 @@ def main() -> None:
         path.mkdir(parents=True)
 
     server_log = staging_root / "server.log"
-    command = args.server_command or default_server_command(args.model, args.port)
+    command = args.server_command or default_server_command(
+        args.model, args.port, args.ranged_forward_impl
+    )
     api_url = f"http://127.0.0.1:{args.port}/v1/completions"
     health_url = f"http://127.0.0.1:{args.port}/health"
     datasets = {
         "leval": load_requests(args.leval_dataset, args.limit),
         "loogle": load_requests(args.loogle_dataset, args.limit),
     }
-    environment = build_server_environment(args.lmcache_config)
+    environment = build_server_environment(
+        args.lmcache_config, profile_decode=args.profile_decode
+    )
     write_fault_spec(args.fault_spec_path, {"enabled": False})
     result_paths: dict[str, list[Path]] = {name: [] for name in SCENARIOS}
 
@@ -189,6 +194,21 @@ def main() -> None:
                     quiesce_seconds=args.quiesce_seconds,
                     fault_pattern=str(config["fault_pattern"]),
                     scenario=scenario,
+                    concurrency=args.concurrency,
+                )
+                run_batched_ranged_preflight(
+                    request=datasets["loogle" if scenario == "raid0" else "leval"][0],
+                    api_url=api_url,
+                    model=args.model,
+                    fault_spec_path=args.fault_spec_path,
+                    server_log=server_log,
+                    output_dir=staging_dirs[scenario],
+                    quiesce_seconds=args.quiesce_seconds,
+                    fault_pattern=str(config["fault_pattern"]),
+                    scenario=scenario,
+                )
+                validate_batched_preflight(
+                    staging_dirs[scenario] / "batched-preflight.json", 8192
                 )
 
             for repeat, dataset_name, scenario in build_suite_schedule(args.repeats):
@@ -211,7 +231,9 @@ def main() -> None:
                     scenario=scenario,
                 )
                 validate_result(result)
-                _validate_direct_profile(result)
+                validate_direct_result(result, 8192)
+                if args.profile_decode:
+                    validate_decode_profile(result)
                 result_paths[scenario].append(result)
                 print(f"completed {scenario}/{result.stem}", flush=True)
         finally:
@@ -231,15 +253,29 @@ def main() -> None:
                 {
                     "scenario": scenario,
                     "mode": "two_stage",
+                    "result_name": args.result_name,
                     "model": args.model,
                     "tensor_parallel_size": 2,
                     "concurrency": args.concurrency,
                     "repeats": args.repeats,
                     "io_mode": "odirect",
+                    "ranged_forward_impl": (
+                        "custom-server-command"
+                        if args.server_command
+                        else args.ranged_forward_impl
+                    ),
                     "cache_dir": str(cache_dir),
                     "lmcache_config": str(args.lmcache_config),
                     "server_start_count": 1,
-                    "server_environment": SERVER_ENV_OVERRIDES,
+                    "server_environment": {
+                        **SERVER_ENV_OVERRIDES,
+                        **(
+                            {"KV_HOLE_PROFILE_DECODE": "1"}
+                            if args.profile_decode
+                            else {}
+                        ),
+                    },
+                    "decode_profile_enabled": args.profile_decode,
                     "finished_at": finished_at,
                     "result_files": [str(path.name) for path in paths],
                 },
@@ -249,9 +285,17 @@ def main() -> None:
         )
         shutil.copy2(server_log, staging / "server.log")
 
-    for scenario, config in SCENARIOS.items():
-        _promote_scenario(staging_dirs[scenario], Path(config["output_dir"]))
-    shutil.rmtree(staging_root)
+    if args.output_root is None:
+        destinations = {
+            staging_dirs[scenario]: Path(config["result_root"]) / args.result_name
+            for scenario, config in SCENARIOS.items()
+        }
+    else:
+        destinations = {
+            staging_dirs[scenario]: output_root / args.result_name / scenario
+            for scenario in SCENARIOS
+        }
+    atomic_publish(staging_root, destinations)
 
 
 if __name__ == "__main__":

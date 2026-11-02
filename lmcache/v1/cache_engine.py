@@ -58,6 +58,7 @@ from lmcache.v1.memory_management import (
     TensorMemoryObj,
 )
 from lmcache.v1.metadata import LMCacheMetadata
+from lmcache.v1.range_load_pipeline import KVRangeLoadPipeline, RangeChunk
 from lmcache.v1.pin_monitor import PinMonitor
 from lmcache.v1.platform import current_device_spec
 from lmcache.v1.storage_backend.storage_manager import StorageManager
@@ -218,6 +219,7 @@ class LMCacheEngine:
         self.lookup_pins: dict[str, dict[str, list]] = defaultdict(
             lambda: defaultdict(list)
         )
+        self._range_load_pipelines: dict[str, KVRangeLoadPipeline] = {}
 
         InitializeUsageContext(config, metadata)
         self.stats_monitor = LMCStatsMonitor.GetOrCreate()
@@ -245,6 +247,80 @@ class LMCacheEngine:
         self.hidden_state_store: Optional[HiddenStateStore] = None
         if config.enable_hidden_state_cache:
             self.hidden_state_store = HiddenStateStore(config, token_database)
+
+    def start_range_load_pipeline(
+        self,
+        tokens: Union[torch.Tensor, list[int]],
+        mask: Optional[torch.Tensor] = None,
+        **kwargs,
+    ) -> KVRangeLoadPipeline:
+        """Submit LocalDisk reads and return before the full batch completes."""
+        if self.async_loading or self.use_layerwise:
+            raise NotImplementedError(
+                "range load pipeline requires synchronous non-layerwise retrieval"
+            )
+        if self.storage_manager is None or self.gpu_connector is None:
+            raise RuntimeError("LMCache engine is not initialized")
+        request_id = self._get_req_id(kwargs)
+        if not request_id:
+            raise ValueError("pipelined retrieval requires req_id")
+        previous = self._range_load_pipelines.pop(request_id, None)
+        if previous is not None:
+            previous.close()
+
+        request_configs = kwargs.get("request_configs")
+        chunk_infos: list[tuple[CacheEngineKey, int, int]] = []
+        for start, end, key in self.token_database.process_tokens(
+            tokens=tokens,
+            mask=mask,
+            request_configs=request_configs,
+        ):
+            assert isinstance(key, CacheEngineKey)
+            chunk_infos.append((key, start, end))
+        self.storage_manager.register_fault_request_chunks(
+            chunk_infos, self.retrieve_locations
+        )
+        located = self.storage_manager.get_chunk_locations(
+            chunk_infos, search_range=self.retrieve_locations
+        )
+        if any(location != "LocalDiskBackend" for *_prefix, location in located):
+            raise NotImplementedError(
+                "pipelined retrieval currently requires every chunk on LocalDiskBackend"
+            )
+        keys = [key for key, _start, _end, _location in located]
+        futures = self.storage_manager.submit_batched_get(keys, "LocalDiskBackend")
+        pipeline_id = request_id
+        transfer_kwargs = dict(kwargs)
+        pipeline = KVRangeLoadPipeline(
+            request_id=request_id,
+            pipeline_id=pipeline_id,
+            chunks=[
+                RangeChunk(key=key, start=start, end=end)
+                for key, start, end, _location in located
+            ],
+            futures=futures,
+            gpu_connector=self.gpu_connector,
+            transfer_kwargs=transfer_kwargs,
+        )
+        self._range_load_pipelines[request_id] = pipeline
+        return pipeline
+
+    def get_range_load_pipeline(
+        self, request_id: str, pipeline_id: str
+    ) -> Optional[KVRangeLoadPipeline]:
+        pipeline = self._range_load_pipelines.get(request_id)
+        if pipeline is None or pipeline.pipeline_id != pipeline_id:
+            return None
+        return pipeline
+
+    def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
+        pipeline = self.get_range_load_pipeline(request_id, pipeline_id)
+        if pipeline is not None:
+            self._range_load_pipelines.pop(request_id, None)
+            pipeline.close()
+
+    def finish_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
+        self.cancel_range_load_pipeline(request_id, pipeline_id)
 
     def set_health_monitor(self, health_monitor: "HealthMonitor") -> None:
         """
@@ -1705,6 +1781,10 @@ class LMCacheEngine:
     def close(self) -> None:
         """Close the cache engine and free all the resources"""
         logger.info("Closing LMCacheEngine...")
+
+        for pipeline in list(self._range_load_pipelines.values()):
+            pipeline.close()
+        self._range_load_pipelines.clear()
 
         if self.hidden_state_store is not None:
             try:

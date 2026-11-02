@@ -592,6 +592,44 @@ class LocalDiskBackend(StorageBackendInterface):
 
         return results
 
+    def submit_get_tasks(
+        self, keys: Sequence[CacheEngineKey]
+    ) -> list[Future[Optional[MemoryObj]]]:
+        """Submit independent blocking reads without waiting for the batch.
+
+        This is the storage boundary used by pipelined hole recovery.  Buffer
+        allocation remains on the caller thread so allocator bookkeeping is
+        serialized, while every actual O_DIRECT ``readinto`` is represented
+        by its own future and may complete out of order.
+        """
+        with self.disk_lock:
+            metas = [self.dict.get(key) for key in keys]
+
+        futures: list[Future[Optional[MemoryObj]]] = []
+        for key, meta in zip(keys, metas, strict=True):
+            if meta is None:
+                future: Future[Optional[MemoryObj]] = Future()
+                future.set_result(None)
+                futures.append(future)
+                continue
+            memory_obj = self.local_cpu_backend.allocate(
+                meta.shape, meta.dtype, meta.fmt
+            )
+            if memory_obj is None:
+                future = Future()
+                future.set_result(None)
+                futures.append(future)
+                continue
+            futures.append(
+                self._read_thread_pool.submit(
+                    self._load_chunk_into_memory,
+                    key,
+                    meta.path,
+                    memory_obj,
+                )
+            )
+        return futures
+
     def _load_chunk_into_memory(
         self,
         key: CacheEngineKey,

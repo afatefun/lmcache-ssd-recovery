@@ -41,6 +41,42 @@ WORKER_PROFILE_RE = re.compile(
     r"forward_cuda_ms=([0-9.]+) total_tokens=(\d+) "
     r"request_ids=(\S*) scheduled=(\S*)"
 )
+LOAD_STATUS_RE = re.compile(
+    r"KV_HOLE_LOAD_STATUS step_id=(\d+) tp_rank=(\d+) "
+    r"load_status_check_us=([0-9.]+) failed=(True|False)"
+)
+INITIAL_FORWARD_SKIPPED_RE = re.compile(
+    r"KV_HOLE_RECOVERY initial_forward_skipped step_id=(\d+)"
+)
+RANGED_PROFILE_RE = re.compile(
+    r"KV_HOLE_RANGED_PROFILE step_id=(\d+) tp_rank=(\d+) "
+    r"request_id=(\S+) execution_id=(\d+) ranged_hole_count=(\d+) "
+    r"ranged_token_count=(\d+) ranged_group_count=(\d+) "
+    r"group_start_index=(\d+) group_end_index=(\d+) "
+    r"total_group_count=(\d+) is_final_slice=(True|False) ranges=(\S+) "
+    r"ranged_qkv_ms=([0-9.]+) ranged_kv_scatter_ms=([0-9.]+) "
+    r"ranged_attention_ms=([0-9.]+) ranged_output_mlp_ms=([0-9.]+) "
+    r"ranged_forward_ms=([0-9.]+) ranged_recovery_rounds=(\d+)"
+    r"(?: ranged_forward_impl=(\w+) ranged_breakdown_available=(0|1))?"
+)
+PIPELINE_COMPLETE_RE = re.compile(
+    r"KV_HOLE_PIPELINE recovery_complete request_id=(\S+) execution_id=(\d+) "
+    r"holes=(\[.*?\]) loaded_ranges=(\[.*?\]) recoverable_end=(\d+) "
+    r"recomputed_tokens=(\d+) group_count=(\d+)"
+)
+PIPELINE_PROFILE_RE = re.compile(
+    r"KV_HOLE_PIPELINE_PROFILE step_id=(\d+) tp_rank=(\d+) "
+    r"request_id=(\S+) execution_id=(\d+) pipeline_group_count=(\d+) "
+    r"pipeline_group_tokens=(\d+) pipeline_wait_for_read_ms=([0-9.]+) "
+    r"pipeline_wait_for_copy_ms=([0-9.]+) "
+    r"pipeline_read_forward_overlap_ms=([0-9.]+) "
+    r"pipeline_copy_forward_overlap_ms=([0-9.]+) "
+    r"pipeline_startup_ms=([0-9.]+) "
+    r"pipeline_ssd_read_start_ns=(\d+) pipeline_ssd_read_end_ns=(\d+) "
+    r"pipeline_gpu_copy_start_ns=(\d+) pipeline_gpu_copy_end_ns=(\d+) "
+    r"pipeline_forward_start_ns=(\d+) pipeline_forward_end_ns=(\d+) "
+    r"pipeline_drain_ms=([0-9.]+)"
+)
 
 
 def _range_tokens(ranges: list[tuple[int, int]]) -> int:
@@ -160,8 +196,78 @@ def parse_log_metrics(
             "loaded_ranges": loaded_ranges,
             "recoverable_end": int(raw_recoverable_end),
         }
+    pipeline_completions: dict[str, dict[str, Any]] = {}
+    for match in PIPELINE_COMPLETE_RE.finditer(text):
+        (
+            request_id,
+            execution_id,
+            raw_holes,
+            raw_loaded,
+            raw_recoverable_end,
+            recomputed_tokens,
+            group_count,
+        ) = match.groups()
+        request_id = _canonical_request_id(request_id, known_request_ids)
+        completion = {
+            "execution_id": int(execution_id),
+            "holes": [tuple(value) for value in ast.literal_eval(raw_holes)],
+            "loaded_ranges": [
+                tuple(value) for value in ast.literal_eval(raw_loaded)
+            ],
+            "recoverable_end": int(raw_recoverable_end),
+            "recomputed_tokens": int(recomputed_tokens),
+            "group_count": int(group_count),
+        }
+        pipeline_completions[request_id] = completion
+        plans[request_id] = {
+            "holes": completion["holes"],
+            "loaded_ranges": completion["loaded_ranges"],
+            "recoverable_end": completion["recoverable_end"],
+        }
+
+    pipeline_profiles: list[dict[str, Any]] = []
+    for match in PIPELINE_PROFILE_RE.finditer(text):
+        values = match.groups()
+        pipeline_profiles.append(
+            {
+                "step_id": int(values[0]),
+                "tp_rank": int(values[1]),
+                "request_id": _canonical_request_id(values[2], known_request_ids),
+                "execution_id": int(values[3]),
+                "pipeline_group_count": int(values[4]),
+                "pipeline_group_tokens": int(values[5]),
+                "pipeline_wait_for_read_ms": float(values[6]),
+                "pipeline_wait_for_copy_ms": float(values[7]),
+                "pipeline_read_forward_overlap_ms": float(values[8]),
+                "pipeline_copy_forward_overlap_ms": float(values[9]),
+                "pipeline_startup_ms": float(values[10]),
+                "pipeline_ssd_read_start_ns": int(values[11]),
+                "pipeline_ssd_read_end_ns": int(values[12]),
+                "pipeline_gpu_copy_start_ns": int(values[13]),
+                "pipeline_gpu_copy_end_ns": int(values[14]),
+                "pipeline_forward_start_ns": int(values[15]),
+                "pipeline_forward_end_ns": int(values[16]),
+                "pipeline_drain_ms": float(values[17]),
+            }
+        )
+    pipeline_timing_names = (
+        "pipeline_wait_for_read_ms",
+        "pipeline_wait_for_copy_ms",
+        "pipeline_read_forward_overlap_ms",
+        "pipeline_copy_forward_overlap_ms",
+        "pipeline_startup_ms",
+        "pipeline_drain_ms",
+    )
+    pipeline_profile_timings = {
+        name: _timing_stats([float(value[name]) for value in pipeline_profiles])
+        for name in pipeline_timing_names
+    }
 
     recovery_rounds_by_request: dict[str, int] = {}
+    for request_id in pipeline_completions:
+        # The scheduler transaction is atomic even when the worker executes
+        # several internal range groups.
+        recovery_rounds_by_request[request_id] = 1
     for request_id, _end in ADVANCE_RE.findall(text):
         request_id = _canonical_request_id(request_id, known_request_ids)
         recovery_rounds_by_request[request_id] = (
@@ -221,11 +327,142 @@ def parse_log_metrics(
             "scheduled": scheduled,
         }
 
+    load_status_steps: dict[int, dict[int, float]] = {}
+    for raw_step_id, raw_rank, raw_us, _failed in LOAD_STATUS_RE.findall(text):
+        load_status_steps.setdefault(int(raw_step_id), {})[int(raw_rank)] = float(
+            raw_us
+        )
+    initial_forward_skipped_steps = {
+        int(step_id) for step_id in INITIAL_FORWARD_SKIPPED_RE.findall(text)
+    }
+
+    ranged_steps: dict[int, dict[int, dict[str, dict[str, Any]]]] = {}
+    for match in RANGED_PROFILE_RE.finditer(text):
+        (
+            raw_step_id,
+            raw_rank,
+            request_id,
+            raw_execution_id,
+            raw_hole_count,
+            raw_token_count,
+            raw_group_count,
+            raw_group_start,
+            raw_group_end,
+            raw_total_groups,
+            raw_is_final,
+            raw_ranges,
+            raw_qkv_ms,
+            raw_scatter_ms,
+            raw_attention_ms,
+            raw_output_mlp_ms,
+            raw_forward_ms,
+            raw_rounds,
+            raw_forward_impl,
+            raw_breakdown_available,
+        ) = match.groups()
+        step_id = int(raw_step_id)
+        rank = int(raw_rank)
+        request_id = _canonical_request_id(request_id, known_request_ids)
+        ranged_steps.setdefault(step_id, {}).setdefault(rank, {})[request_id] = {
+            "request_id": request_id,
+            "execution_id": int(raw_execution_id),
+            "ranged_hole_count": int(raw_hole_count),
+            "ranged_token_count": int(raw_token_count),
+            "ranged_group_count": int(raw_group_count),
+            "group_start_index": int(raw_group_start),
+            "group_end_index": int(raw_group_end),
+            "total_group_count": int(raw_total_groups),
+            "is_final_slice": raw_is_final == "True",
+            "ranges": [
+                tuple(map(int, value.split(":"))) for value in raw_ranges.split(",")
+            ],
+            "ranged_qkv_ms": float(raw_qkv_ms),
+            "ranged_kv_scatter_ms": float(raw_scatter_ms),
+            "ranged_attention_ms": float(raw_attention_ms),
+            "ranged_output_mlp_ms": float(raw_output_mlp_ms),
+            "ranged_forward_ms": float(raw_forward_ms),
+            "ranged_recovery_rounds": int(raw_rounds),
+            "ranged_forward_impl": raw_forward_impl or "model",
+            "ranged_breakdown_available": (
+                raw_breakdown_available != "0"
+                if raw_breakdown_available is not None
+                else True
+            ),
+        }
+
+    ranged_tokens_by_request: dict[str, int] = {}
+    ranged_holes_by_request: dict[str, int] = {}
+    ranged_slices_by_request: dict[str, list[dict[str, Any]]] = {}
+    ranged_profile_mismatches: list[dict[str, Any]] = []
+    for step_id, ranks in ranged_steps.items():
+        request_ids = {
+            request_id for requests in ranks.values() for request_id in requests
+        }
+        for request_id in request_ids:
+            rank_values = [
+                requests[request_id]
+                for requests in ranks.values()
+                if request_id in requests
+            ]
+            signatures = {
+                (
+                    value["execution_id"],
+                    value["ranged_hole_count"],
+                    value["ranged_token_count"],
+                    value["ranged_group_count"],
+                    value["group_start_index"],
+                    value["group_end_index"],
+                    value["total_group_count"],
+                    value["is_final_slice"],
+                    tuple(value["ranges"]),
+                    value["ranged_forward_impl"],
+                )
+                for value in rank_values
+            }
+            if len(rank_values) != len(ranks) or len(signatures) != 1:
+                ranged_profile_mismatches.append(
+                    {
+                        "step_id": step_id,
+                        "request_id": request_id,
+                        "worker_ranks": sorted(ranks),
+                    }
+                )
+            representative = rank_values[0]
+            recovery_rounds_by_request[request_id] = (
+                recovery_rounds_by_request.get(request_id, 0)
+                + representative["ranged_recovery_rounds"]
+            )
+            ranged_tokens_by_request[request_id] = (
+                ranged_tokens_by_request.get(request_id, 0)
+                + representative["ranged_token_count"]
+            )
+            ranged_holes_by_request[request_id] = (
+                ranged_holes_by_request.get(request_id, 0)
+                + representative["ranged_hole_count"]
+            )
+            ranged_slices_by_request.setdefault(request_id, []).append(
+                {
+                    "step_id": step_id,
+                    "execution_id": representative["execution_id"],
+                    "group_start_index": representative["group_start_index"],
+                    "group_end_index": representative["group_end_index"],
+                    "total_group_count": representative["total_group_count"],
+                    "is_final_slice": representative["is_final_slice"],
+                    "ranges": representative["ranges"],
+                }
+            )
+    for slices in ranged_slices_by_request.values():
+        slices.sort(key=lambda value: (value["group_start_index"], value["step_id"]))
+
     profile_steps: list[dict[str, Any]] = []
     for step_id, engine in sorted(engine_steps.items()):
         ranks = worker_steps.get(step_id, {})
         step = dict(engine)
-        step["worker_ranks"] = sorted(ranks)
+        step["worker_ranks"] = sorted(
+            set(ranks)
+            | set(load_status_steps.get(step_id, {}))
+            | set(ranged_steps.get(step_id, {}))
+        )
         for metric in (
             "prepare_input_cpu_us",
             "prepare_input_gpu_ms",
@@ -235,6 +472,43 @@ def parse_log_metrics(
                 (rank_values[metric] for rank_values in ranks.values()),
                 default=math.nan,
             )
+        ranged_ranks = ranged_steps.get(step_id, {})
+        ranged_rank_events = [
+            value for requests in ranged_ranks.values() for value in requests.values()
+        ]
+        for metric in (
+            "ranged_qkv_ms",
+            "ranged_kv_scatter_ms",
+            "ranged_attention_ms",
+            "ranged_output_mlp_ms",
+            "ranged_forward_ms",
+        ):
+            step[metric] = max(
+                (
+                    rank_values[metric]
+                    for rank_values in ranged_rank_events
+                    if metric == "ranged_forward_ms"
+                    or rank_values["ranged_breakdown_available"]
+                ),
+                default=math.nan,
+            )
+        step["ranged_forward_impls"] = sorted(
+            {value["ranged_forward_impl"] for value in ranged_rank_events}
+        )
+        step["load_status_check_us"] = max(
+            load_status_steps.get(step_id, {}).values(), default=math.nan
+        )
+        if ranged_ranks:
+            representative_rank = ranged_ranks[min(ranged_ranks)]
+            for metric in (
+                "ranged_hole_count",
+                "ranged_token_count",
+                "ranged_group_count",
+                "ranged_recovery_rounds",
+            ):
+                step[metric] = sum(
+                    value[metric] for value in representative_rank.values()
+                )
         profile_steps.append(step)
 
     profile_metric_names = (
@@ -246,6 +520,12 @@ def parse_log_metrics(
         "prepare_input_cpu_us",
         "prepare_input_gpu_ms",
         "forward_cuda_ms",
+        "load_status_check_us",
+        "ranged_qkv_ms",
+        "ranged_kv_scatter_ms",
+        "ranged_attention_ms",
+        "ranged_output_mlp_ms",
+        "ranged_forward_ms",
     )
     profile_timings = {
         metric: _timing_stats(
@@ -263,8 +543,7 @@ def parse_log_metrics(
                 [
                     float(step[metric])
                     for step in profile_steps
-                    if step["phase"] == phase
-                    and not math.isnan(float(step[metric]))
+                    if step["phase"] == phase and not math.isnan(float(step[metric]))
                 ]
             )
             for metric in profile_metric_names
@@ -312,12 +591,20 @@ def parse_log_metrics(
         ),
         "retrieved_tokens_by_request": retrieved_tokens_by_request,
         "hole_recovery_plans": plans,
+        "pipelined_recovery_completions": pipeline_completions,
+        "pipeline_profiles": pipeline_profiles,
+        "pipeline_profile_timings": pipeline_profile_timings,
         "hole_count": sum(len(plan["holes"]) for plan in plans.values()),
         "hole_tokens": hole_tokens,
         "skipped_suffix_tokens": skipped_suffix_tokens,
         "recompute_tokens": recompute_tokens,
         "recovery_rounds": sum(recovery_rounds_by_request.values()),
         "recovery_rounds_by_request": recovery_rounds_by_request,
+        "ranged_tokens_by_request": ranged_tokens_by_request,
+        "ranged_holes_by_request": ranged_holes_by_request,
+        "ranged_slices_by_request": ranged_slices_by_request,
+        "ranged_profile_mismatches": ranged_profile_mismatches,
+        "initial_forward_skipped": len(initial_forward_skipped_steps),
         "expected_cached_tokens": expected_cached_tokens,
         "suffix_reuse_ratio": (
             skipped_suffix_tokens / expected_cached_tokens

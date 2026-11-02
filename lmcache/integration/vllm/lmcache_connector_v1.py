@@ -139,6 +139,24 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
         """Return non-contiguous KV hole recovery plans."""
         return self._lmcache_engine.get_hole_recovery_plans()
 
+    def peek_sync_load_failed(self) -> bool:
+        return self._lmcache_engine.peek_sync_load_failed()
+
+    def has_range_load_reports(self) -> bool:
+        return self._lmcache_engine.has_range_load_reports()
+
+    def get_range_load_reports(self):
+        return self._lmcache_engine.get_range_load_reports()
+
+    def get_pipelined_recovery_registrations(self):
+        return self._lmcache_engine.get_pipelined_recovery_registrations()
+
+    def get_range_load_pipeline(self, request_id: str, pipeline_id: str):
+        return self._lmcache_engine.get_range_load_pipeline(request_id, pipeline_id)
+
+    def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
+        self._lmcache_engine.cancel_range_load_pipeline(request_id, pipeline_id)
+
     def shutdown(self):
         """
         Shutdown the connector. This is called when the worker process

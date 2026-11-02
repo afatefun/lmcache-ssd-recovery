@@ -52,12 +52,12 @@ def summarize_paths(paths: list[Path]) -> dict[str, Any]:
     recovery_groups: dict[tuple[str, str], dict[str, float]] = defaultdict(
         lambda: defaultdict(float)
     )
-    profile_groups: dict[
-        tuple[str, str], dict[str, list[float]]
-    ] = defaultdict(lambda: defaultdict(list))
-    phase_profile_groups: dict[
-        tuple[str, str], dict[str, dict[str, list[float]]]
-    ] = defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    profile_groups: dict[tuple[str, str], dict[str, list[float]]] = defaultdict(
+        lambda: defaultdict(list)
+    )
+    phase_profile_groups: dict[tuple[str, str], dict[str, dict[str, list[float]]]] = (
+        defaultdict(lambda: defaultdict(lambda: defaultdict(list)))
+    )
     run_meta: list[dict[str, Any]] = []
     for path in paths:
         payload = _load(path)
@@ -94,16 +94,15 @@ def summarize_paths(paths: list[Path]) -> dict[str, Any]:
             "skipped_suffix_tokens",
             "recompute_tokens",
             "recovery_rounds",
+            "initial_forward_skipped",
             "expected_cached_tokens",
         ):
             recovery_groups[key][metric] += float(recovery.get(metric) or 0)
         profile_groups[key]["kv_retrieve_critical_ms"].extend(
-            float(value)
-            for value in recovery.get("kv_retrieve_critical_ms_values", [])
+            float(value) for value in recovery.get("kv_retrieve_critical_ms_values", [])
         )
         profile_groups[key]["gpu_kv_load_critical_ms"].extend(
-            float(value)
-            for value in recovery.get("gpu_kv_load_critical_ms_values", [])
+            float(value) for value in recovery.get("gpu_kv_load_critical_ms_values", [])
         )
         for step in recovery.get("profile_steps", []):
             phase = str(step.get("phase") or "unknown")
@@ -116,6 +115,16 @@ def summarize_paths(paths: list[Path]) -> dict[str, Any]:
                 "prepare_input_cpu_us",
                 "prepare_input_gpu_ms",
                 "forward_cuda_ms",
+                "load_status_check_us",
+                "ranged_qkv_ms",
+                "ranged_kv_scatter_ms",
+                "ranged_attention_ms",
+                "ranged_output_mlp_ms",
+                "ranged_forward_ms",
+                "ranged_hole_count",
+                "ranged_token_count",
+                "ranged_group_count",
+                "ranged_recovery_rounds",
             ):
                 value = step.get(metric)
                 if value is None or math.isnan(float(value)):
@@ -188,6 +197,9 @@ def summarize_paths(paths: list[Path]) -> dict[str, Any]:
             "recompute_tokens": int(recovery.get("recompute_tokens", 0.0)),
             "skipped_suffix_tokens": int(recovery.get("skipped_suffix_tokens", 0.0)),
             "recovery_rounds": int(recovery.get("recovery_rounds", 0.0)),
+            "initial_forward_skipped": int(
+                recovery.get("initial_forward_skipped", 0.0)
+            ),
             "suffix_reuse_ratio": (
                 recovery.get("skipped_suffix_tokens", 0.0)
                 / recovery.get("expected_cached_tokens", 0.0)
@@ -199,8 +211,7 @@ def summarize_paths(paths: list[Path]) -> dict[str, Any]:
             },
             "profile_timings_by_phase": {
                 phase: {
-                    metric: timing_stats(values)
-                    for metric, values in metrics.items()
+                    metric: timing_stats(values) for metric, values in metrics.items()
                 }
                 for phase, metrics in phase_profiles.items()
             },
@@ -359,6 +370,42 @@ def format_markdown(summary: dict[str, Any]) -> str:
                         round_wall=triple(round_wall),
                     )
                 )
+        lines.extend(
+            [
+                "",
+                "| mode | dataset | initial forward skipped | "
+                "load status p50/p95/p99 us | "
+                "ranged QKV p50/p95/p99 ms | scatter p50/p95/p99 ms | "
+                "attention p50/p95/p99 ms | output+MLP p50/p95/p99 ms | "
+                "ranged forward p50/p95/p99 ms |",
+                "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+            ]
+        )
+        for row in summary["summaries"]:
+            timings = row.get("profile_timings", {})
+
+            def ranged_triple(name: str, timings=timings) -> str:
+                metric = timings.get(name, {})
+                return "{:.3f}/{:.3f}/{:.3f}".format(
+                    metric.get("p50", math.nan),
+                    metric.get("p95", math.nan),
+                    metric.get("p99", math.nan),
+                )
+
+            lines.append(
+                "| {mode} | {dataset} | {skipped} | {status} | {qkv} | "
+                "{scatter} | {attention} | {output_mlp} | {forward} |".format(
+                    mode=row["mode"],
+                    dataset=row["dataset"],
+                    skipped=row.get("initial_forward_skipped", 0),
+                    status=ranged_triple("load_status_check_us"),
+                    qkv=ranged_triple("ranged_qkv_ms"),
+                    scatter=ranged_triple("ranged_kv_scatter_ms"),
+                    attention=ranged_triple("ranged_attention_ms"),
+                    output_mlp=ranged_triple("ranged_output_mlp_ms"),
+                    forward=ranged_triple("ranged_forward_ms"),
+                )
+            )
     return "\n".join(lines)
 
 

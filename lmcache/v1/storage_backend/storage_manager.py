@@ -514,6 +514,22 @@ class StorageManager:
                 return memory_objs
         return [None] * len(keys)
 
+    def submit_batched_get(
+        self,
+        keys: Sequence[CacheEngineKey],
+        location: str,
+    ) -> list[Future[Optional[MemoryObj]]]:
+        """Submit per-key reads for a backend that exposes streaming gets."""
+        backend = self.storage_backends.get(location)
+        if backend is None:
+            raise KeyError(f"Unknown storage backend {location}")
+        submit = getattr(backend, "submit_get_tasks", None)
+        if not callable(submit):
+            raise NotImplementedError(
+                f"{type(backend).__name__} does not support pipelined reads"
+            )
+        return submit(keys)
+
     def layerwise_batched_get(
         self,
         keys: List[List[CacheEngineKey]],

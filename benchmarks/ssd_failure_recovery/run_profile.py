@@ -65,7 +65,9 @@ MODE_SEMANTICS = {
     ),
 }
 
-DEFAULT_OUTPUT_DIR = Path("Benchmark/results/one-hole_recover_qwen3_8b")
+DEFAULT_OUTPUT_DIR = Path(
+    "Benchmark/results/parallel_two_request/one-hole_recover_qwen3_8b"
+)
 
 
 def load_requests(path: Path, limit: int | None = None) -> list[BenchRequest]:

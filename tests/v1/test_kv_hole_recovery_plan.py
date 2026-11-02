@@ -67,6 +67,24 @@ def test_build_hole_recovery_plan_for_alternating_holes():
     assert plan.loaded_ranges == [(4, 6), (8, 10)]
 
 
+def test_build_range_load_report_preserves_all_segments():
+    adapter = _adapter(block_size=2)
+    expected = torch.tensor(
+        [False, False, True, True, True, True, True, True, True, True]
+    )
+    retrieved = torch.tensor(
+        [False, False, True, True, False, False, True, True, False, False]
+    )
+
+    report = adapter._build_range_load_report("req", expected, retrieved)
+
+    assert report is not None
+    assert report.expected_range == (2, 10)
+    assert report.loaded_ranges == [(2, 4), (6, 8)]
+    assert report.failed_ranges == [(4, 6), (8, 10)]
+    assert report.recoverable_end == 8
+
+
 def test_build_hole_recovery_plan_excludes_alternating_tail_miss():
     adapter = _adapter(block_size=2)
     expected = torch.ones(8, dtype=torch.bool)

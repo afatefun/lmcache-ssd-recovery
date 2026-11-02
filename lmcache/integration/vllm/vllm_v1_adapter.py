@@ -21,7 +21,11 @@ from vllm.distributed.parallel_state import (
 )
 from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import SchedulerOutput
-from vllm.v1.outputs import KVHoleRecoveryPlan
+from vllm.v1.outputs import (
+    KVHoleRecoveryPlan,
+    KVPipelinedRecoveryRegistration,
+    KVRangeLoadReport,
+)
 from vllm.v1.request import RequestStatus
 from vllm.version import __version__ as VLLM_VERSION
 import torch
@@ -589,6 +593,16 @@ class LMCacheConnectorV1Impl:
         )
         self._invalid_block_ids: set[int] = set()
         self._hole_recovery_plans: list[KVHoleRecoveryPlan] = []
+        self._range_load_reports: list[KVRangeLoadReport] = []
+        self._pipelined_recovery_registrations: list[
+            KVPipelinedRecoveryRegistration
+        ] = []
+        self._pipelined_recovery_enabled = (
+            vllm_config.kv_transfer_config.get_from_extra_config(
+                "kv_hole_recovery_execution", "sequential"
+            )
+            == "pipelined_segment"
+        )
 
     def _check_legacy_register_kv_caches(self) -> None:
         """Check for legacy connector without register_kv_caches implementation."""
@@ -851,22 +865,109 @@ class LMCacheConnectorV1Impl:
                     next(layerwise_retriever)
                     self.layerwise_retrievers.append(layerwise_retriever)
             else:
-                ret_token_mask = self.lmcache_engine.retrieve(
-                    tokens[:lmcache_cached_tokens],
-                    token_mask[:lmcache_cached_tokens],
-                    kvcaches=kvcaches,
-                    slot_mapping=slot_mapping[:lmcache_cached_tokens],
-                    vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
-                    request_configs=request.request_configs,
-                    req_id=request.req_id,
+                pipeline_enabled = self._pipelined_recovery_enabled and (
+                    is_kv_hole_recovery_enabled(
+                        self.config,
+                        request.request_configs,
+                        async_loading=self.config.enable_async_loading,
+                        use_layerwise=self.use_layerwise,
+                    )
                 )
+                if pipeline_enabled:
+                    pipeline = self.lmcache_engine.start_range_load_pipeline(
+                        tokens[:lmcache_cached_tokens],
+                        token_mask[:lmcache_cached_tokens],
+                        kvcaches=kvcaches,
+                        slot_mapping=slot_mapping[:lmcache_cached_tokens],
+                        vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
+                        request_configs=request.request_configs,
+                        req_id=request.req_id,
+                    )
+                    first_failed_index = pipeline.wait_initial_decision()
+                    ret_token_mask = torch.zeros(
+                        lmcache_cached_tokens, dtype=torch.bool, device="cpu"
+                    )
+                    if first_failed_index is None:
+                        pipeline.submit_all_cpu_ready()
+                        for chunk_index, chunk in enumerate(pipeline.chunks):
+                            pipeline.wait_copy(chunk_index)
+                            ret_token_mask[chunk.start : chunk.end] = True
+                        self.lmcache_engine.finish_range_load_pipeline(
+                            request.req_id, pipeline.pipeline_id
+                        )
+                    else:
+                        # Copy any prefix/future chunks that already completed;
+                        # outstanding O_DIRECT futures keep running after the
+                        # initial forward is skipped.
+                        pipeline.submit_all_cpu_ready()
+                        failed_chunk = pipeline.chunks[first_failed_index]
+                        expected_cpu = token_mask[:lmcache_cached_tokens].to(
+                            device="cpu", dtype=torch.bool
+                        )
+                        expected_indices = torch.nonzero(
+                            expected_cpu, as_tuple=False
+                        ).flatten()
+                        expected_start = int(expected_indices[0].item())
+                        expected_end = int(expected_indices[-1].item()) + 1
+                        for chunk_index in range(first_failed_index):
+                            chunk = pipeline.chunks[chunk_index]
+                            pipeline.wait_copy(chunk_index)
+                            ret_token_mask[chunk.start : chunk.end] = True
+                        self._pipelined_recovery_registrations.append(
+                            KVPipelinedRecoveryRegistration(
+                                request_id=request.req_id,
+                                pipeline_id=pipeline.pipeline_id,
+                                expected_range=(expected_start, expected_end),
+                                first_failed_range=(
+                                    failed_chunk.start,
+                                    failed_chunk.end,
+                                ),
+                                reserved_end=expected_end,
+                            )
+                        )
+                        failure_view = expected_cpu.clone()
+                        failure_view[
+                            failed_chunk.start : failed_chunk.end
+                        ] = False
+                        missing_blocks = self.record_failed_blocks(
+                            request.req_id,
+                            expected_cpu,
+                            failure_view,
+                            slot_mapping[:lmcache_cached_tokens],
+                        )
+                        self._invalid_block_ids.update(missing_blocks)
+                else:
+                    ret_token_mask = self.lmcache_engine.retrieve(
+                        tokens[:lmcache_cached_tokens],
+                        token_mask[:lmcache_cached_tokens],
+                        kvcaches=kvcaches,
+                        slot_mapping=slot_mapping[:lmcache_cached_tokens],
+                        vllm_cached_tokens=request.load_spec.vllm_cached_tokens,
+                        request_configs=request.request_configs,
+                        req_id=request.req_id,
+                    )
+
+                if not pipeline_enabled and is_kv_hole_recovery_enabled(
+                    self.config,
+                    request.request_configs,
+                    async_loading=self.config.enable_async_loading,
+                    use_layerwise=self.use_layerwise,
+                ):
+                    expected_mask = token_mask[:lmcache_cached_tokens]
+                    expected_cpu = expected_mask.to(device="cpu", dtype=torch.bool)
+                    retrieved_cpu = ret_token_mask.to(device="cpu", dtype=torch.bool)
+                    report = self._build_range_load_report(
+                        request.req_id, expected_cpu, retrieved_cpu
+                    )
+                    if report is not None:
+                        self._range_load_reports.append(report)
 
                 # Check the result
                 num_retrieved_tokens = ret_token_mask.sum().item()
                 num_expected_tokens = (
                     lmcache_cached_tokens - request.load_spec.vllm_cached_tokens
                 )
-                if num_retrieved_tokens < num_expected_tokens:
+                if not pipeline_enabled and num_retrieved_tokens < num_expected_tokens:
                     logger.error(
                         "Request %s"
                         "The number of retrieved tokens is less than the "
@@ -925,6 +1026,33 @@ class LMCacheConnectorV1Impl:
         if in_range:
             ranges.append((range_start, end))
         return ranges
+
+    def _build_range_load_report(
+        self,
+        request_id: str,
+        expected_mask: torch.Tensor,
+        ret_mask: torch.Tensor,
+    ) -> Optional[KVRangeLoadReport]:
+        expected = expected_mask.to(device="cpu", dtype=torch.bool)
+        retrieved = ret_mask.to(device="cpu", dtype=torch.bool)
+        expected_indices = torch.nonzero(expected, as_tuple=False).flatten()
+        if expected_indices.numel() == 0:
+            return None
+        expected_start = int(expected_indices[0].item())
+        expected_end = int(expected_indices[-1].item()) + 1
+        loaded_mask = expected & retrieved
+        failed_mask = expected & ~retrieved
+        return KVRangeLoadReport(
+            request_id=request_id,
+            expected_range=(expected_start, expected_end),
+            loaded_ranges=self._mask_ranges(loaded_mask, True, expected_end),
+            failed_ranges=self._mask_ranges(failed_mask, True, expected_end),
+            recoverable_end=(
+                int(torch.nonzero(loaded_mask)[-1].item()) + 1
+                if torch.any(loaded_mask)
+                else expected_start
+            ),
+        )
 
     def _build_hole_recovery_plan(
         self,
@@ -1436,6 +1564,11 @@ class LMCacheConnectorV1Impl:
     def get_finished(
         self, finished_req_ids: set[str]
     ) -> tuple[Optional[set[str]], Optional[set[str]]]:
+        if self.lmcache_engine is not None:
+            for request_id in finished_req_ids:
+                self.lmcache_engine.cancel_range_load_pipeline(
+                    request_id, request_id
+                )
         return None, None
 
     def get_block_ids_with_load_errors(self) -> set[int]:
@@ -1447,6 +1580,37 @@ class LMCacheConnectorV1Impl:
         plans = self._hole_recovery_plans.copy()
         self._hole_recovery_plans.clear()
         return plans
+
+    def peek_sync_load_failed(self) -> bool:
+        """Non-consuming status used before model forward."""
+        return bool(self._pipelined_recovery_registrations) or any(
+            report.failed_ranges for report in self._range_load_reports
+        )
+
+    def has_range_load_reports(self) -> bool:
+        return bool(
+            self._range_load_reports or self._pipelined_recovery_registrations
+        )
+
+    def get_range_load_reports(self) -> list[KVRangeLoadReport]:
+        reports = self._range_load_reports.copy()
+        self._range_load_reports.clear()
+        return reports
+
+    def get_pipelined_recovery_registrations(
+        self,
+    ) -> list[KVPipelinedRecoveryRegistration]:
+        registrations = self._pipelined_recovery_registrations.copy()
+        self._pipelined_recovery_registrations.clear()
+        return registrations
+
+    def get_range_load_pipeline(self, request_id: str, pipeline_id: str):
+        assert self.lmcache_engine is not None
+        return self.lmcache_engine.get_range_load_pipeline(request_id, pipeline_id)
+
+    def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
+        assert self.lmcache_engine is not None
+        self.lmcache_engine.cancel_range_load_pipeline(request_id, pipeline_id)
 
     @_lmcache_nvtx_annotate
     def shutdown(self):

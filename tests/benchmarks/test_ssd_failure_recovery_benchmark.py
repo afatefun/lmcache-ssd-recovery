@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
-from unittest.mock import MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, patch
 
 # Third Party
 import pytest
@@ -474,6 +475,30 @@ def test_log_metrics_joins_profile_steps_and_normalizes_request_ids() -> None:
             "KV_HOLE_PROFILE_WORKER step_id=7 tp_rank=1 phase=hole_recompute "
             "prepare_input_cpu_us=12 prepare_input_gpu_ms=3 "
             "forward_cuda_ms=6 total_tokens=256 request_ids=x scheduled=x:256",
+            "KV_HOLE_LOAD_STATUS step_id=6 tp_rank=0 "
+            "load_status_check_us=7 failed=True",
+            "KV_HOLE_LOAD_STATUS step_id=6 tp_rank=1 "
+            "load_status_check_us=9 failed=True",
+            "KV_HOLE_RECOVERY initial_forward_skipped step_id=6",
+            "KV_HOLE_RECOVERY initial_forward_skipped step_id=6",
+            f"KV_HOLE_RANGED_PROFILE step_id=7 tp_rank=0 request_id={internal_id} "
+            "execution_id=2 ranged_hole_count=1 ranged_token_count=256 "
+            "ranged_group_count=1 group_start_index=0 group_end_index=1 "
+            "total_group_count=1 is_final_slice=True ranges=256:512 "
+            "ranged_qkv_ms=1 ranged_kv_scatter_ms=2 "
+            "ranged_attention_ms=3 ranged_output_mlp_ms=4 "
+            "ranged_forward_ms=11 ranged_recovery_rounds=1",
+            f"KV_HOLE_RANGED_PROFILE step_id=7 tp_rank=1 request_id={internal_id} "
+            "execution_id=2 ranged_hole_count=1 ranged_token_count=256 "
+            "ranged_group_count=1 group_start_index=0 group_end_index=1 "
+            "total_group_count=1 is_final_slice=True ranges=256:512 "
+            "ranged_qkv_ms=1.5 ranged_kv_scatter_ms=2.5 "
+            "ranged_attention_ms=3.5 ranged_output_mlp_ms=4.5 "
+            "ranged_forward_ms=12 ranged_recovery_rounds=1",
+            "KV_HOLE_PROFILE_ENGINE step_id=6 phase=initial_kv_load "
+            "schedule_us=10 model_execute_wait_ms=7 output_update_us=2 "
+            "round_wall_ms=20 recovery_control_us=0 total_tokens=0 "
+            f"request_ids={internal_id} recovery={{}}",
             "KV_HOLE_PROFILE_ENGINE step_id=7 phase=hole_recompute "
             "schedule_us=20 model_execute_wait_ms=8 output_update_us=30 "
             "round_wall_ms=9 recovery_control_us=4 total_tokens=256 "
@@ -489,8 +514,164 @@ def test_log_metrics_joins_profile_steps_and_normalizes_request_ids() -> None:
     assert metrics["kv_retrieve_critical_ms"]["p50"] == 12
     assert metrics["gpu_kv_load_critical_ms"]["p50"] == 4
     assert metrics["profile_steps"][0]["worker_ranks"] == [0, 1]
-    assert metrics["profile_steps"][0]["forward_cuda_ms"] == 6
+    assert metrics["profile_steps"][0]["load_status_check_us"] == 9
+    assert metrics["profile_steps"][1]["forward_cuda_ms"] == 6
+    assert metrics["profile_steps"][1]["ranged_forward_ms"] == 12
+    assert metrics["profile_steps"][1]["ranged_token_count"] == 256
+    assert metrics["recovery_rounds"] == 1
+    assert metrics["initial_forward_skipped"] == 1
     assert metrics["profile_missing_worker_steps"] == []
+
+
+def test_log_metrics_aggregates_opt_in_decode_steps() -> None:
+    log_metrics = _load_module("log_metrics_decode", BENCH_DIR / "log_metrics.py")
+    text = "\n".join(
+        [
+            "KV_HOLE_PROFILE_ENGINE step_id=20 phase=decode "
+            "schedule_us=15 model_execute_wait_ms=9 output_update_us=4 "
+            "round_wall_ms=10 recovery_control_us=0 total_tokens=2 "
+            "request_ids=req-a,req-b recovery={}",
+            "KV_HOLE_PROFILE_WORKER step_id=20 tp_rank=0 phase=decode "
+            "prepare_input_cpu_us=11 prepare_input_gpu_ms=1.5 "
+            "forward_cuda_ms=6 total_tokens=2 request_ids=req-a,req-b "
+            "scheduled=req-a:1,req-b:1",
+            "KV_HOLE_PROFILE_WORKER step_id=20 tp_rank=1 phase=decode "
+            "prepare_input_cpu_us=13 prepare_input_gpu_ms=2.5 "
+            "forward_cuda_ms=7 total_tokens=2 request_ids=req-a,req-b "
+            "scheduled=req-a:1,req-b:1",
+        ]
+    )
+
+    metrics = log_metrics.parse_log_metrics(text)
+
+    step = metrics["profile_steps"][0]
+    assert step["phase"] == "decode"
+    assert step["worker_ranks"] == [0, 1]
+    assert step["prepare_input_cpu_us"] == 13
+    assert step["prepare_input_gpu_ms"] == 2.5
+    assert step["forward_cuda_ms"] == 7
+    assert metrics["profile_timings_by_phase"]["decode"]["round_wall_ms"]["p50"] == 10
+    assert metrics["profile_missing_worker_steps"] == []
+
+
+def test_log_metrics_aggregates_multiple_ranged_requests_per_step() -> None:
+    log_metrics = _load_module("log_metrics_multi", BENCH_DIR / "log_metrics.py")
+    request_ids = ["run-r0", "run-r1"]
+    lines = [
+        f"Registered KV hole recovery plan for request {request_id}: "
+        "holes=[(256, 512)], loaded_ranges=[(512, 768)], recoverable_end=768"
+        for request_id in request_ids
+    ]
+    for rank in (0, 1):
+        for index, request_id in enumerate(request_ids):
+            lines.append(
+                "KV_HOLE_RANGED_PROFILE step_id=9 "
+                f"tp_rank={rank} request_id={request_id} execution_id={20 + index} "
+                "ranged_hole_count=1 ranged_token_count=256 "
+                "ranged_group_count=1 group_start_index=0 group_end_index=1 "
+                "total_group_count=1 is_final_slice=True ranges=256:512 "
+                "ranged_qkv_ms=1 "
+                "ranged_kv_scatter_ms=2 ranged_attention_ms=3 "
+                "ranged_output_mlp_ms=4 ranged_forward_ms=10 "
+                "ranged_recovery_rounds=1"
+            )
+    lines.append(
+        "KV_HOLE_PROFILE_ENGINE step_id=9 phase=hole_recompute "
+        "schedule_us=20 model_execute_wait_ms=8 output_update_us=30 "
+        "round_wall_ms=12 recovery_control_us=4 total_tokens=512 "
+        "request_ids=run-r0,run-r1 recovery={}"
+    )
+
+    metrics = log_metrics.parse_log_metrics(
+        "\n".join(lines), {request_id: 800 for request_id in request_ids}
+    )
+
+    assert metrics["recovery_rounds_by_request"] == {"run-r0": 1, "run-r1": 1}
+    assert metrics["ranged_tokens_by_request"] == {"run-r0": 256, "run-r1": 256}
+    assert metrics["ranged_holes_by_request"] == {"run-r0": 1, "run-r1": 1}
+    assert metrics["ranged_slices_by_request"]["run-r0"] == [
+        {
+            "step_id": 9,
+            "execution_id": 20,
+            "group_start_index": 0,
+            "group_end_index": 1,
+            "total_group_count": 1,
+            "is_final_slice": True,
+            "ranges": [(256, 512)],
+        }
+    ]
+    assert metrics["profile_steps"][0]["ranged_token_count"] == 512
+    assert metrics["profile_steps"][0]["ranged_hole_count"] == 2
+    assert metrics["profile_steps"][0]["ranged_forward_ms"] == 10
+    assert metrics["ranged_profile_mismatches"] == []
+
+
+def test_log_metrics_keeps_generic_forward_without_fake_component_timings() -> None:
+    log_metrics = _load_module("log_metrics_generic", BENCH_DIR / "log_metrics.py")
+    request_id = "run-generic"
+    text = "\n".join(
+        [
+            f"Registered KV hole recovery plan for request {request_id}: "
+            "holes=[(256, 512)], loaded_ranges=[(512, 768)], "
+            "recoverable_end=768",
+            "KV_HOLE_RANGED_PROFILE step_id=11 tp_rank=0 "
+            f"request_id={request_id} execution_id=30 "
+            "ranged_hole_count=1 ranged_token_count=256 "
+            "ranged_group_count=1 group_start_index=0 group_end_index=1 "
+            "total_group_count=1 is_final_slice=True ranges=256:512 "
+            "ranged_qkv_ms=0 ranged_kv_scatter_ms=0 "
+            "ranged_attention_ms=0 ranged_output_mlp_ms=0 "
+            "ranged_forward_ms=9 ranged_recovery_rounds=1 "
+            "ranged_forward_impl=generic ranged_breakdown_available=0",
+            "KV_HOLE_PROFILE_ENGINE step_id=11 phase=hole_recompute "
+            "schedule_us=1 model_execute_wait_ms=10 output_update_us=1 "
+            "round_wall_ms=12 recovery_control_us=0 total_tokens=256 "
+            f"request_ids={request_id} recovery={{}}",
+        ]
+    )
+
+    metrics = log_metrics.parse_log_metrics(text, {request_id: 800})
+
+    step = metrics["profile_steps"][0]
+    assert step["ranged_forward_impls"] == ["generic"]
+    assert step["ranged_forward_ms"] == 9
+    assert math.isnan(step["ranged_qkv_ms"])
+    assert metrics["profile_timings"]["ranged_qkv_ms"]["count"] == 0
+    assert metrics["profile_timings"]["ranged_forward_ms"]["p50"] == 9
+
+
+def test_log_metrics_parses_pipelined_recovery_timeline() -> None:
+    log_metrics = _load_module("log_metrics_pipeline", BENCH_DIR / "log_metrics.py")
+    text = "\n".join(
+        [
+            "KV_HOLE_PIPELINE recovery_complete request_id=run-r0 "
+            "execution_id=3 holes=[(256, 512), (768, 1024)] "
+            "loaded_ranges=[(512, 768), (1024, 1280)] "
+            "recoverable_end=1280 recomputed_tokens=512 group_count=1 "
+            "timestamp=1.0",
+            "KV_HOLE_PIPELINE_PROFILE step_id=9 tp_rank=0 request_id=run-r0 "
+            "execution_id=3 pipeline_group_count=1 pipeline_group_tokens=512 "
+            "pipeline_wait_for_read_ms=2.0 pipeline_wait_for_copy_ms=3.0 "
+            "pipeline_read_forward_overlap_ms=4.0 "
+            "pipeline_copy_forward_overlap_ms=5.0 pipeline_startup_ms=6.0 "
+            "pipeline_ssd_read_start_ns=10 pipeline_ssd_read_end_ns=20 "
+            "pipeline_gpu_copy_start_ns=12 pipeline_gpu_copy_end_ns=21 "
+            "pipeline_forward_start_ns=14 pipeline_forward_end_ns=19 "
+            "pipeline_drain_ms=11.0",
+        ]
+    )
+
+    metrics = log_metrics.parse_log_metrics(text, {"run-r0": 1280})
+
+    assert metrics["hole_count"] == 2
+    assert metrics["hole_tokens"] == 512
+    assert metrics["skipped_suffix_tokens"] == 512
+    assert metrics["pipelined_recovery_completions"]["run-r0"][
+        "recomputed_tokens"
+    ] == 512
+    assert metrics["pipeline_profile_timings"][
+        "pipeline_read_forward_overlap_ms"
+    ]["sum"] == 4.0
 
 
 def test_odirect_unaligned_read_fails_without_buffered_fallback() -> None:
@@ -533,6 +714,85 @@ def test_two_stage_suite_schedule_has_twelve_profile_passes() -> None:
 
     schedule = suite.build_suite_schedule(3)
 
+    assert len(schedule) == 12
+
+
+def test_two_stage_suite_validates_decode_profile(tmp_path: Path) -> None:
+    sys.path.insert(0, str(BENCH_DIR))
+    try:
+        suite = _load_module(
+            "run_two_stage_suite_decode", BENCH_DIR / "run_two_stage_suite.py"
+        )
+    finally:
+        sys.path.remove(str(BENCH_DIR))
+
+    result = tmp_path / "result.json"
+    result.write_text(
+        json.dumps(
+            {
+                "recovery_metrics": {
+                    "profile_timings_by_phase": {
+                        "decode": {
+                            "round_wall_ms": {"count": 3},
+                            "forward_cuda_ms": {"count": 3},
+                        }
+                    },
+                    "profile_missing_worker_steps": [],
+                }
+            }
+        )
+    )
+    suite.validate_decode_profile(result)
+
+    payload = json.loads(result.read_text())
+    payload["recovery_metrics"]["profile_timings_by_phase"]["decode"][
+        "forward_cuda_ms"
+    ]["count"] = 2
+    result.write_text(json.dumps(payload))
+    with pytest.raises(RuntimeError, match="count mismatch"):
+        suite.validate_decode_profile(result)
+
+
+def test_consistent_matrix_schedule_has_36_profile_passes() -> None:
+    sys.path.insert(0, str(BENCH_DIR))
+    try:
+        matrix = _load_module(
+            "run_consistent_matrix", BENCH_DIR / "run_consistent_matrix.py"
+        )
+    finally:
+        sys.path.remove(str(BENCH_DIR))
+    config = matrix.load_config(
+        Path(__file__).resolve().parents[3]
+        / "Benchmark"
+            / "results"
+            / "parallel_two_request"
+            / "configs"
+            / "ssd_failure_recovery_matrix.json"
+    )
+    schedule = matrix.build_schedule(config)
+    assert len(schedule) == 36
+    assert {(dataset, scenario, mode) for _, dataset, scenario, mode in schedule} == {
+        (dataset, scenario, mode)
+        for dataset in ("leval", "loogle")
+        for scenario in ("one-hole", "raid0")
+        for mode in ("normal", "full_recompute", "two_stage")
+    }
+    assert {(dataset, scenario) for _repeat, dataset, scenario, _mode in schedule} == {
+        (dataset, scenario)
+        for dataset in ("leval", "loogle")
+        for scenario in ("one-hole", "raid0")
+    }
+
+
+def test_sequential_baseline_schedule_has_twelve_profile_passes() -> None:
+    sys.path.insert(0, str(BENCH_DIR))
+    try:
+        baseline = _load_module(
+            "run_sequential_baseline", BENCH_DIR / "run_sequential_baseline.py"
+        )
+    finally:
+        sys.path.remove(str(BENCH_DIR))
+    schedule = baseline.build_schedule(3)
     assert len(schedule) == 12
     assert {(dataset, scenario) for _repeat, dataset, scenario in schedule} == {
         (dataset, scenario)
@@ -581,6 +841,26 @@ def test_matrix_disables_flashinfer_sampler_for_blackwell(tmp_path: Path) -> Non
     assert environment["LMCACHE_CONFIG_FILE"] == str(config.resolve())
     assert environment["VLLM_USE_FLASHINFER_SAMPLER"] == "0"
     assert environment["PYTHONHASHSEED"] == "0"
+    assert "KV_HOLE_PROFILE_DECODE" not in environment
+
+    decode_environment = run_matrix.build_server_environment(
+        config, profile_decode=True
+    )
+    assert decode_environment["KV_HOLE_PROFILE_DECODE"] == "1"
+
+
+def test_server_command_selects_ranged_forward_implementation() -> None:
+    sys.path.insert(0, str(BENCH_DIR))
+    try:
+        run_matrix = _load_module("run_matrix_impl", BENCH_DIR / "run_matrix.py")
+    finally:
+        sys.path.remove(str(BENCH_DIR))
+
+    generic = run_matrix.default_server_command("model", 8000, "generic")
+    native = run_matrix.default_server_command("model", 8000, "model")
+
+    assert 'kv_hole_recovery_ranged_forward_impl":"generic"' in generic
+    assert 'kv_hole_recovery_ranged_forward_impl":"model"' in native
 
 
 def test_matrix_validation_derives_raid0_counts_from_prompts(tmp_path: Path) -> None:
@@ -695,7 +975,10 @@ def test_matrix_preflight_runs_warmup_and_two_stage_probe(tmp_path: Path) -> Non
     metrics = {
         "disk_injected_failures": 30,
         "hole_count": 15,
-        "recovery_rounds": 15,
+        "recovery_rounds": 1,
+        "recovery_rounds_by_request": {"preflight-two-stage-r0": 1},
+        "initial_forward_skipped": 1,
+        "ranged_profile_mismatches": [],
     }
 
     with (
@@ -718,3 +1001,196 @@ def test_matrix_preflight_runs_warmup_and_two_stage_probe(tmp_path: Path) -> Non
     probe_body = run_pass.call_args_list[1].args[-1]
     assert warmup_body["kv_transfer_params"]["lmcache.enable_kv_hole_recovery"] is False
     assert probe_body["kv_transfer_params"]["lmcache.enable_kv_hole_recovery"] is True
+
+
+def test_batched_preflight_records_multi_request_recovery(
+    tmp_path: Path,
+) -> None:
+    sys.path.insert(0, str(BENCH_DIR))
+    try:
+        run_matrix = _load_module(
+            "run_matrix_batched_preflight", BENCH_DIR / "run_matrix.py"
+        )
+    finally:
+        sys.path.remove(str(BENCH_DIR))
+    request = run_matrix.BenchRequest(
+        request_id="r0",
+        prompt="hello",
+        max_tokens=1,
+        dataset="leval",
+        task="qa",
+        prompt_tokens=800,
+    )
+    probe_result = {
+        "request_id": "probe",
+        "success": True,
+        "first_token_s": [0.1, 0.1],
+        "latency_s": 0.2,
+        "outputs": ["same", "same"],
+        "output_token_ids": [[1], [1]],
+    }
+    request_ids = [
+        "batched-two-stage-one-hole-0",
+        "batched-two-stage-one-hole-1",
+    ]
+    metrics = {
+        "hole_recovery_plans": {
+            request_id: {"holes": [[256, 512]]} for request_id in request_ids
+        },
+        "ranged_tokens_by_request": {request_id: 256 for request_id in request_ids},
+        "ranged_slices_by_request": {
+            request_id: [
+                {
+                    "step_id": 9,
+                    "execution_id": index + 1,
+                    "group_start_index": 0,
+                    "group_end_index": 1,
+                    "total_group_count": 1,
+                    "is_final_slice": True,
+                    "ranges": [[256, 512]],
+                }
+            ]
+            for index, request_id in enumerate(request_ids)
+        },
+        "profile_steps": [{"step_id": 9, "ranged_token_count": 512}],
+        "ranged_profile_mismatches": [],
+    }
+    server_log = tmp_path / "server.log"
+    server_log.write_text("")
+
+    with (
+        patch.object(
+            run_matrix,
+            "send_batched_completion_probe",
+            new=AsyncMock(return_value=probe_result),
+        ),
+        patch.object(run_matrix, "parse_log_metrics", return_value=metrics),
+        patch.object(run_matrix, "quiesce"),
+    ):
+        run_matrix.run_batched_ranged_preflight(
+            request=request,
+            api_url="http://test/v1/completions",
+            model="model",
+            fault_spec_path=tmp_path / "fault.json",
+            server_log=server_log,
+            output_dir=tmp_path,
+            quiesce_seconds=0,
+            fault_pattern="middle",
+            scenario="one-hole",
+        )
+
+    assert (tmp_path / "batched-preflight.json").exists()
+
+
+def test_consistent_validator_accepts_multi_request_sliced_recovery(
+    tmp_path: Path,
+) -> None:
+    sys.path.insert(0, str(BENCH_DIR))
+    try:
+        runner = _load_module(
+            "run_consistent_matrix_validator",
+            BENCH_DIR / "run_consistent_matrix.py",
+        )
+    finally:
+        sys.path.remove(str(BENCH_DIR))
+
+    result = tmp_path / "result.json"
+    result.write_text(
+        json.dumps(
+            {
+                "mode": "two_stage",
+                "requests": [
+                    {"request_id": "r0", "success": True},
+                    {"request_id": "r1", "success": True},
+                ],
+                "proc_io_delta": {"read_bytes": 4096},
+                "recovery_metrics": {
+                    "disk_read_errors": 0,
+                    "disk_successful_reads": 4,
+                    "disk_io_modes": {"odirect": 4},
+                    "initial_forward_skipped": 2,
+                    "hole_recovery_plans": {
+                        "r0": {"holes": [[256, 512], [768, 1024]]},
+                        "r1": {"holes": [[256, 512]]},
+                    },
+                    "recovery_rounds_by_request": {"r0": 2, "r1": 1},
+                    "ranged_tokens_by_request": {"r0": 512, "r1": 256},
+                    "ranged_holes_by_request": {"r0": 2, "r1": 1},
+                    "ranged_slices_by_request": {
+                        "r0": [
+                            {
+                                "step_id": 10,
+                                "execution_id": 1,
+                                "group_start_index": 0,
+                                "group_end_index": 1,
+                                "total_group_count": 2,
+                                "is_final_slice": False,
+                                "ranges": [[256, 512]],
+                            },
+                            {
+                                "step_id": 11,
+                                "execution_id": 3,
+                                "group_start_index": 1,
+                                "group_end_index": 2,
+                                "total_group_count": 2,
+                                "is_final_slice": True,
+                                "ranges": [[768, 1024]],
+                            },
+                        ],
+                        "r1": [
+                            {
+                                "step_id": 10,
+                                "execution_id": 2,
+                                "group_start_index": 0,
+                                "group_end_index": 1,
+                                "total_group_count": 1,
+                                "is_final_slice": True,
+                                "ranges": [[256, 512]],
+                            }
+                        ],
+                    },
+                    "profile_timings": {"ranged_forward_ms": {"count": 2}},
+                    "profile_steps": [
+                        {"ranged_token_count": 512},
+                        {"ranged_token_count": 256},
+                    ],
+                    "ranged_profile_mismatches": [],
+                    "profile_missing_worker_steps": [],
+                },
+            }
+        )
+    )
+
+    runner.validate_direct_result(result, max_num_batched_tokens=512)
+
+    payload = json.loads(result.read_text())
+    payload["recovery_metrics"]["profile_steps"][0]["ranged_token_count"] = 513
+    result.write_text(json.dumps(payload))
+    with pytest.raises(RuntimeError, match="exceeds token budget"):
+        runner.validate_direct_result(result, max_num_batched_tokens=512)
+
+    runner._validate_ranged_slices(
+        "large-hole",
+        [[256, 1024]],
+        [
+            {
+                "step_id": 20,
+                "execution_id": 4,
+                "group_start_index": 0,
+                "group_end_index": 1,
+                "total_group_count": 2,
+                "is_final_slice": False,
+                "ranges": [[256, 512]],
+            },
+            {
+                "step_id": 21,
+                "execution_id": 5,
+                "group_start_index": 1,
+                "group_end_index": 2,
+                "total_group_count": 2,
+                "is_final_slice": True,
+                "ranges": [[512, 1024]],
+            },
+        ],
+        result,
+    )
