@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import torch
 
@@ -111,3 +112,27 @@ def test_request_override_disables_hole_recovery_plan():
     )
 
     assert plan is None
+
+
+def test_store_repaired_kv_uses_pipeline_keys_and_exact_hole_ranges():
+    adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    engine = MagicMock()
+    adapter._manager = SimpleNamespace(lmcache_engine=engine)
+    adapter.store_repaired_kv("req", "pipe", 7, [(256, 512)])
+
+    engine.store_repaired_pipeline_ranges.assert_called_once()
+    call = engine.store_repaired_pipeline_ranges.call_args.kwargs
+    assert call["ranges"] == [(256, 512)]
+    assert call["request_id"] == "req"
+    assert call["pipeline_id"] == "pipe"
+    assert call["execution_id"] == 7
+
+
+def test_store_repaired_kv_ignores_empty_ranges():
+    adapter = LMCacheConnectorV1Impl.__new__(LMCacheConnectorV1Impl)
+    engine = MagicMock()
+    adapter._manager = SimpleNamespace(lmcache_engine=engine)
+
+    adapter.store_repaired_kv("req", "pipe", 7, [])
+
+    engine.store_repaired_pipeline_ranges.assert_not_called()

@@ -434,6 +434,51 @@ class StorageManager:
             for memory_obj in objs:
                 memory_obj.ref_count_down()
 
+    def batched_repair(
+        self,
+        keys: Sequence[CacheEngineKey],
+        memory_objs: List[MemoryObj],
+        repair_contexts: Sequence[dict[str, Any]],
+        location: str = "LocalDiskBackend",
+    ) -> None:
+        """Asynchronously replace failed cache entries in a storage backend.
+
+        Args:
+            keys: Cache keys for reconstructed chunks.
+            memory_objs: Reconstructed KV objects allocated by this manager.
+            repair_contexts: Per-key tracing metadata.
+            location: Backend that owns the failed entries.
+
+        Raises:
+            RuntimeError: If called from a scheduler-only storage manager.
+            ValueError: If the target backend does not support repair writes.
+        """
+        if self.allocator_backend is None:
+            raise RuntimeError("Batched repair not available for scheduler role")
+        backend = self.storage_backends.get(location)
+        submit = getattr(backend, "batched_submit_repair_task", None)
+        if backend is None or not callable(submit):
+            raise ValueError(f"Storage backend {location} does not support repair")
+
+        allocator_backend = backend.get_allocator_backend()
+        if get_backend_cname(allocator_backend) == get_backend_cname(
+            self.allocator_backend
+        ):
+            repair_keys, repair_objs = keys, memory_objs
+        else:
+            repair_keys, repair_objs = allocate_and_copy_objects(
+                allocator_backend,
+                keys,
+                memory_objs,
+                self.internal_copy_stream,
+            )
+        submit(repair_keys, repair_objs, repair_contexts=repair_contexts)
+        for memory_obj in repair_objs:
+            memory_obj.ref_count_down()
+        if repair_objs is not memory_objs:
+            for memory_obj in memory_objs:
+                memory_obj.ref_count_down()
+
     def get(
         self,
         key: CacheEngineKey,

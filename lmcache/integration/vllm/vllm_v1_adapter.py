@@ -1612,6 +1612,30 @@ class LMCacheConnectorV1Impl:
         assert self.lmcache_engine is not None
         self.lmcache_engine.cancel_range_load_pipeline(request_id, pipeline_id)
 
+    def store_repaired_kv(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        execution_id: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        """Queue reconstructed hole ranges for asynchronous SSD replacement.
+
+        Args:
+            request_id: Producer request identifier.
+            pipeline_id: Active range-load pipeline identifier.
+            execution_id: Pipelined recovery execution identifier.
+            ranges: Chunk-aligned token ranges reconstructed on this worker.
+        """
+        if not ranges or self.lmcache_engine is None:
+            return
+        self.lmcache_engine.store_repaired_pipeline_ranges(
+            request_id=request_id,
+            pipeline_id=pipeline_id,
+            execution_id=execution_id,
+            ranges=ranges,
+        )
+
     @_lmcache_nvtx_annotate
     def shutdown(self):
         """Shutdown the connector by delegating to LMCacheManager."""

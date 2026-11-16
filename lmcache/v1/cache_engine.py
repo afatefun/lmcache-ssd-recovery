@@ -322,6 +322,91 @@ class LMCacheEngine:
     def finish_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
         self.cancel_range_load_pipeline(request_id, pipeline_id)
 
+    def store_repaired_pipeline_ranges(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        execution_id: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        """Queue reconstructed ranges from an active load pipeline to SSD.
+
+        Args:
+            request_id: Producer request identifier.
+            pipeline_id: Active range-load pipeline identifier.
+            execution_id: Recovery execution identifier used for tracing.
+            ranges: Reconstructed chunk ranges to persist.
+
+        Raises:
+            RuntimeError: If the pipeline or engine storage is unavailable.
+            ValueError: If any range does not exactly identify a pipeline chunk.
+        """
+        if not ranges:
+            return
+        pipeline = self.get_range_load_pipeline(request_id, pipeline_id)
+        if (
+            pipeline is None
+            or self.storage_manager is None
+            or self.gpu_connector is None
+        ):
+            raise RuntimeError(f"Range-load pipeline is unavailable for {request_id}")
+        chunks_by_range = {
+            (chunk.start, chunk.end): chunk for chunk in pipeline.chunks
+        }
+        try:
+            chunks = [chunks_by_range[value] for value in ranges]
+        except KeyError as exc:
+            raise ValueError(
+                f"Repaired range {exc.args[0]} is not a complete pipeline chunk"
+            ) from exc
+
+        memory_objs: list[MemoryObj] = []
+        selected_chunks: list[RangeChunk] = []
+        for chunk in chunks:
+            num_tokens = chunk.end - chunk.start
+            memory_obj = self.storage_manager.allocate(
+                self.metadata.get_shapes(num_tokens),
+                self.metadata.get_dtypes(),
+                busy_loop=self.config.get_extra_config_value(
+                    "force_store_wait", False
+                ),
+                fmt=self.fmt,
+            )
+            if memory_obj is None:
+                logger.warning(
+                    "Skipping remaining repaired chunks for %s because CPU "
+                    "staging memory is under pressure",
+                    request_id,
+                )
+                break
+            memory_objs.append(memory_obj)
+            selected_chunks.append(chunk)
+        if not memory_objs:
+            return
+
+        starts = [chunk.start for chunk in selected_chunks]
+        ends = [chunk.end for chunk in selected_chunks]
+        self.gpu_connector.batched_from_gpu(
+            memory_objs,
+            starts,
+            ends,
+            **pipeline.transfer_kwargs,
+        )
+        contexts = [
+            {
+                "request_id": request_id,
+                "execution_id": execution_id,
+                "token_start": chunk.start,
+                "token_end": chunk.end,
+            }
+            for chunk in selected_chunks
+        ]
+        self.storage_manager.batched_repair(
+            [chunk.key for chunk in selected_chunks],
+            memory_objs,
+            contexts,
+        )
+
     def set_health_monitor(self, health_monitor: "HealthMonitor") -> None:
         """
         Set the health monitor reference.

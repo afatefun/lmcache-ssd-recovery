@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import threading
+import uuid
 import time
 
 # Third Party
@@ -180,6 +181,7 @@ class LocalDiskBackend(StorageBackendInterface):
         self._fault_key_request_indices: dict[str, int] = {}
         self._fault_key_request_lengths: dict[str, int] = {}
         self._fault_lock = threading.Lock()
+        self._smoke_read_delay_s = 0.0
         if config.extra_config is not None:
             fault_spec_path = config.extra_config.get("ssd_failure_fault_spec_path")
             if fault_spec_path:
@@ -187,6 +189,15 @@ class LocalDiskBackend(StorageBackendInterface):
             inline_fault_spec = config.extra_config.get("ssd_failure_fault_spec")
             if isinstance(inline_fault_spec, dict):
                 self._fault_spec = inline_fault_spec
+            smoke_delay_ms = float(
+                config.extra_config.get("ssd_failure_smoke_read_delay_ms", 0.0)
+            )
+            if smoke_delay_ms:
+                if os.environ.get("VLLM_SERVER_DEV_MODE") != "1":
+                    raise ValueError(
+                        "ssd_failure_smoke_read_delay_ms is dev-mode only"
+                    )
+                self._smoke_read_delay_s = smoke_delay_ms / 1000.0
 
         thread_count = config.get_extra_config_value(
             "disk_io_threads", _DEFAULT_THREAD_COUNT
@@ -476,6 +487,60 @@ class LocalDiskBackend(StorageBackendInterface):
             self.loop,
         )
 
+    def submit_repair_task(
+        self,
+        key: CacheEngineKey,
+        memory_obj: MemoryObj,
+        repair_context: Optional[dict[str, Any]] = None,
+    ) -> None:
+        """Asynchronously replace a failed disk entry with repaired KV.
+
+        Args:
+            key: Cache key for the repaired chunk.
+            memory_obj: CPU memory containing the reconstructed KV.
+            repair_context: Request and token-range fields used for tracing.
+
+        The old entry remains visible as failed until the replacement file is
+        atomically installed. Concurrent repairs for the same key are coalesced.
+        """
+        assert memory_obj.tensor is not None
+        context = repair_context or {}
+        with self.disk_lock:
+            existing = self.dict.get(key)
+            if existing is not None and existing.repaired:
+                return
+            if not self.disk_worker.try_insert_put_task(key):
+                return
+
+        memory_obj.ref_count_up()
+        tp_rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            else int(os.environ.get("LOCAL_RANK", "-1"))
+        )
+        logger.info(
+            "SSD_REPAIR_STORE status=queued request_id=%s execution_id=%s "
+            "token_start=%s token_end=%s tp_rank=%d key=%s timestamp=%.9f",
+            context.get("request_id"),
+            context.get("execution_id"),
+            context.get("token_start"),
+            context.get("token_end"),
+            tp_rank,
+            key,
+            time.monotonic(),
+        )
+        asyncio.run_coroutine_threadsafe(
+            self.disk_worker.submit_task(
+                "put",
+                self.async_repair_bytes_to_disk,
+                key=key,
+                memory_obj=memory_obj,
+                repair_context=context,
+            ),
+            self.loop,
+        )
+
     # TODO(Jiayi): enable real batching
     def batched_submit_put_task(
         self,
@@ -498,6 +563,19 @@ class LocalDiskBackend(StorageBackendInterface):
             self.submit_put_task(
                 key, memory_obj, on_complete_callback=on_complete_callback
             )
+
+    def batched_submit_repair_task(
+        self,
+        keys: Sequence[CacheEngineKey],
+        memory_objs: List[MemoryObj],
+        repair_contexts: Optional[Sequence[dict[str, Any]]] = None,
+    ) -> None:
+        """Queue atomic replacement writes for reconstructed chunks."""
+        contexts = repair_contexts or [{} for _ in keys]
+        for key, memory_obj, context in zip(
+            keys, memory_objs, contexts, strict=True
+        ):
+            self.submit_repair_task(key, memory_obj, context)
 
     def get_blocking(
         self,
@@ -803,6 +881,80 @@ class LocalDiskBackend(StorageBackendInterface):
                 logger.warning("on_complete_callback failed for key %s: %s", key, e)
 
     @_lmcache_nvtx_annotate
+    @torch.inference_mode()
+    def async_repair_bytes_to_disk(
+        self,
+        key: CacheEngineKey,
+        memory_obj: MemoryObj,
+        repair_context: dict[str, Any],
+    ) -> None:
+        """Atomically publish reconstructed KV and mark its metadata repaired."""
+        buffer = memory_obj.byte_array
+        final_path = self._key_to_path(key)
+        temp_path = f"{final_path}.repair-{uuid.uuid4().hex}.tmp"
+        status = "complete"
+        tp_rank = (
+            torch.distributed.get_rank()
+            if torch.distributed.is_available()
+            and torch.distributed.is_initialized()
+            else int(os.environ.get("LOCAL_RANK", "-1"))
+        )
+        try:
+            self.write_file(buffer, temp_path)
+            os.replace(temp_path, final_path)
+            size = memory_obj.get_physical_size()
+            shape = memory_obj.metadata.shape
+            dtype = memory_obj.metadata.dtype
+            fmt = memory_obj.metadata.fmt
+            cached_positions = memory_obj.metadata.cached_positions
+            with self.disk_lock:
+                previous = self.dict.get(key)
+                pin_count = previous.pin_count if previous is not None else 0
+                generation = previous.generation + 1 if previous is not None else 1
+                previous_size = previous.size if previous is not None else 0
+                self.dict[key] = DiskCacheMetadata(
+                    final_path,
+                    size,
+                    shape,
+                    dtype,
+                    cached_positions,
+                    fmt,
+                    pin_count,
+                    repaired=True,
+                    generation=generation,
+                )
+                if previous is None:
+                    self.cache_policy.update_on_put(key)
+                else:
+                    self.cache_policy.update_on_hit(key, self.dict)
+                size_delta = size - previous_size
+                self.current_cache_size += size_delta
+                self.usage += size_delta
+                self.stats_monitor.update_local_storage_usage(self.usage)
+        except Exception:
+            status = "failed"
+            logger.exception("Failed to persist repaired disk chunk %s", key)
+            try:
+                os.remove(temp_path)
+            except FileNotFoundError:
+                pass
+        finally:
+            memory_obj.ref_count_down()
+            self.disk_worker.remove_put_task(key)
+            logger.info(
+                "SSD_REPAIR_STORE status=%s request_id=%s execution_id=%s "
+                "token_start=%s token_end=%s tp_rank=%d key=%s timestamp=%.9f",
+                status,
+                repair_context.get("request_id"),
+                repair_context.get("execution_id"),
+                repair_context.get("token_start"),
+                repair_context.get("token_end"),
+                tp_rank,
+                key,
+                time.monotonic(),
+            )
+
+    @_lmcache_nvtx_annotate
     def batched_async_load_bytes_from_disk(
         self,
         paths: list[str],
@@ -924,6 +1076,10 @@ class LocalDiskBackend(StorageBackendInterface):
         return lock if lock is not None else nullcontext()
 
     def _should_inject_read_failure(self, key: CacheEngineKey) -> bool:
+        with getattr(self, "disk_lock", nullcontext()):
+            metadata = getattr(self, "dict", {}).get(key)
+            if metadata is not None and metadata.repaired:
+                return False
         spec = self._load_fault_spec()
         if not spec or not spec.get("enabled", False):
             return False
@@ -1010,6 +1166,8 @@ class LocalDiskBackend(StorageBackendInterface):
             else int(os.environ.get("LOCAL_RANK", "-1"))
         )
         io_mode = "odirect" if self.use_odirect else "buffered"
+        if self._smoke_read_delay_s:
+            time.sleep(self._smoke_read_delay_s)
         if self._should_inject_read_failure(key):
             logger.warning("Injected SSD read failure for key %s", key)
             if self._fault_spec_path is not None:
@@ -1060,6 +1218,17 @@ class LocalDiskBackend(StorageBackendInterface):
                 f"read {bytes_read}"
             )
 
+        with self.disk_lock:
+            repaired = bool(
+                (metadata := self.dict.get(key)) is not None and metadata.repaired
+            )
+        if repaired:
+            logger.info(
+                "SSD_REPAIR_REUSE source=ssd tp_rank=%d key=%s timestamp=%.9f",
+                tp_rank,
+                key,
+                time.monotonic(),
+            )
         disk_read_time = time.time() - start_time
         if self._fault_spec_path is not None:
             logger.info(

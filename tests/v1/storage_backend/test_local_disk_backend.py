@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import asyncio
 import os
@@ -654,3 +656,105 @@ class TestSubmitPutTask:
         memory_obj.get_physical_size.assert_not_called()
         memory_obj.ref_count_up.assert_not_called()
         callback.assert_not_called()
+
+
+class TestRepairPutTask:
+    """Tests for atomic replacement of reconstructed disk chunks."""
+
+    @staticmethod
+    def _backend(temp_disk_path: str, key: CacheEngineKey) -> LocalDiskBackend:
+        backend = object.__new__(LocalDiskBackend)
+        backend.path = temp_disk_path
+        backend.use_odirect = False
+        backend.os_disk_bs = 4096
+        backend.disk_lock = threading.Lock()
+        backend.disk_worker = MagicMock()
+        backend.cache_policy = MagicMock()
+        backend.stats_monitor = MagicMock()
+        backend.current_cache_size = 4
+        backend.usage = 4
+        backend._fault_spec_path = None
+        backend._fault_spec_mtime = None
+        backend._fault_spec = {
+            "enabled": True,
+            "fail_chunk_hashes": [str(key.chunk_hash)],
+        }
+        backend._fault_read_counter = 0
+        backend._fault_key_ordinals = {}
+        backend._fault_key_request_indices = {}
+        backend._fault_key_request_lengths = {}
+        backend._fault_lock = threading.Lock()
+        return backend
+
+    @staticmethod
+    def _memory(data: bytes) -> MemoryObj:
+        memory_obj = MagicMock(spec=MemoryObj)
+        memory_obj.byte_array = bytearray(data)
+        memory_obj.get_physical_size.return_value = len(data)
+        memory_obj.metadata = SimpleNamespace(
+            shape=torch.Size([len(data)]),
+            dtype=torch.uint8,
+            fmt=MemoryFormat.KV_2LTD,
+            cached_positions=None,
+        )
+        return memory_obj
+
+    def test_atomic_repair_marks_metadata_and_bypasses_injected_failure(
+        self, temp_disk_path: str
+    ) -> None:
+        key = create_test_key(81)
+        backend = self._backend(temp_disk_path, key)
+        path = backend._key_to_path(key)
+        with open(path, "wb") as file_obj:
+            file_obj.write(b"old!")
+        backend.dict = {
+            key: DiskCacheMetadata(
+                path,
+                4,
+                torch.Size([4]),
+                torch.uint8,
+                None,
+                MemoryFormat.KV_2LTD,
+            )
+        }
+        memory_obj = self._memory(b"new!")
+
+        backend.async_repair_bytes_to_disk(key, memory_obj, {})
+
+        with open(path, "rb") as file_obj:
+            assert file_obj.read() == b"new!"
+        assert backend.dict[key].repaired is True
+        assert backend.dict[key].generation == 1
+        assert backend._should_inject_read_failure(key) is False
+        memory_obj.ref_count_down.assert_called_once_with()
+
+    def test_failed_atomic_repair_keeps_old_file_and_metadata(
+        self, temp_disk_path: str
+    ) -> None:
+        key = create_test_key(82)
+        backend = self._backend(temp_disk_path, key)
+        path = backend._key_to_path(key)
+        with open(path, "wb") as file_obj:
+            file_obj.write(b"old!")
+        metadata = DiskCacheMetadata(
+            path,
+            4,
+            torch.Size([4]),
+            torch.uint8,
+            None,
+            MemoryFormat.KV_2LTD,
+        )
+        backend.dict = {key: metadata}
+        memory_obj = self._memory(b"new!")
+
+        with patch(
+            "lmcache.v1.storage_backend.local_disk_backend.os.replace",
+            side_effect=OSError("replace failed"),
+        ):
+            backend.async_repair_bytes_to_disk(key, memory_obj, {})
+
+        with open(path, "rb") as file_obj:
+            assert file_obj.read() == b"old!"
+        assert backend.dict[key] is metadata
+        assert metadata.repaired is False
+        assert not list(Path(temp_disk_path).glob("*.repair-*.tmp"))

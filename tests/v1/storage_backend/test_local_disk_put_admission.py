@@ -89,6 +89,26 @@ def test_try_insert_put_task_is_atomic() -> None:
     assert worker.put_tasks == [key]
 
 
+def test_repair_put_is_coalesced_while_same_key_is_in_flight() -> None:
+    key = _create_key(9)
+    backend = _create_backend(
+        current_cache_size=10,
+        max_cache_size=100,
+        entries={key: SimpleNamespace(repaired=False)},
+    )
+    memory_obj = _create_memory_obj(10)
+
+    with patch(
+        "lmcache.v1.storage_backend.local_disk_backend.asyncio.run_coroutine_threadsafe"
+    ) as schedule:
+        backend.submit_repair_task(key, memory_obj)
+        backend.submit_repair_task(key, memory_obj)
+
+    assert backend.disk_worker.put_tasks == [key]
+    cast(MagicMock, memory_obj.ref_count_up).assert_called_once_with()
+    schedule.assert_called_once()
+
+
 def test_rejected_put_can_be_retried_after_capacity_is_released() -> None:
     blocker = _create_key(1)
     key = _create_key(2)

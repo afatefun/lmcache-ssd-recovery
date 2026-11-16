@@ -56,7 +56,15 @@ class KVRangeLoadPipeline:
         self.chunks = tuple(chunks)
         self._futures = tuple(futures)
         self._gpu_connector = gpu_connector
-        self._transfer_kwargs = transfer_kwargs
+        # vLLM's slot mapping is a view into a reusable model-runner staging
+        # tensor.  A range pipeline outlives the initial load step, so keeping
+        # that view would make later CPU->GPU loads and repair GPU->CPU stores
+        # address whichever request most recently reused the staging buffer.
+        # KV-cache tensors themselves are intentionally retained by reference.
+        self._transfer_kwargs = dict(transfer_kwargs)
+        slot_mapping = self._transfer_kwargs.get("slot_mapping")
+        if isinstance(slot_mapping, torch.Tensor):
+            self._transfer_kwargs["slot_mapping"] = slot_mapping.detach().clone()
         self._memory_objs: list[Optional[MemoryObj]] = [None] * len(chunks)
         self._states = [RangeChunkState.READING] * len(chunks)
         self._copy_events: list[Optional[torch.cuda.Event]] = [None] * len(chunks)
@@ -76,6 +84,11 @@ class KVRangeLoadPipeline:
         if not self.chunks:
             return (0, 0)
         return (self.chunks[0].start, self.chunks[-1].end)
+
+    @property
+    def transfer_kwargs(self) -> dict[str, Any]:
+        """Return the original GPU transfer arguments for this request."""
+        return self._transfer_kwargs
 
     def __len__(self) -> int:
         return len(self.chunks)
@@ -218,6 +231,24 @@ class KVRangeLoadPipeline:
             self.wait_copy(index)
         with self._lock:
             self._states[index] = RangeChunkState.RECOMPUTE_REQUIRED
+
+    def mark_recompute_required_nowait(self, index: int) -> bool:
+        """Mark a globally failed chunk without introducing an I/O wait.
+
+        A TP peer can report a failed RAID stripe while this rank has a
+        successful CPU object.  The mixed scheduler must not turn that case
+        into a blocking CPU->GPU copy.  It is safe to discard CPU_READY data;
+        an already submitted GPU copy, however, must finish before recovery
+        may overwrite the same slots and is therefore reported as not ready.
+        """
+        state = self.poll_read(index)
+        self.poll_copy_completions()
+        with self._lock:
+            state = self._states[index]
+            if state == RangeChunkState.GPU_COPYING:
+                return False
+            self._states[index] = RangeChunkState.RECOMPUTE_REQUIRED
+            return True
 
     def mark_consumed(self, indices: Sequence[int]) -> None:
         with self._lock:

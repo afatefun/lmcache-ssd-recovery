@@ -313,6 +313,8 @@ class DiskCacheMetadata:
     cached_positions: Optional[torch.Tensor] = None
     fmt: Optional[MemoryFormat] = None
     pin_count: int = 0
+    repaired: bool = False
+    generation: int = 0
 
     def pin(self) -> bool:
         self.pin_count += 1

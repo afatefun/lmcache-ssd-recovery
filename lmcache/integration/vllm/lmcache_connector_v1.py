@@ -157,6 +157,18 @@ class LMCacheConnectorV1Dynamic(KVConnectorBase_V1):
     def cancel_range_load_pipeline(self, request_id: str, pipeline_id: str) -> None:
         self._lmcache_engine.cancel_range_load_pipeline(request_id, pipeline_id)
 
+    def store_repaired_kv(
+        self,
+        request_id: str,
+        pipeline_id: str,
+        execution_id: int,
+        ranges: list[tuple[int, int]],
+    ) -> None:
+        """Queue reconstructed hole ranges for SSD replacement."""
+        self._lmcache_engine.store_repaired_kv(
+            request_id, pipeline_id, execution_id, ranges
+        )
+
     def shutdown(self):
         """
         Shutdown the connector. This is called when the worker process
