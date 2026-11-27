@@ -1,5 +1,45 @@
 # SSD Failure Recovery Benchmark
 
+## Physical token-striped LocalDiskBackend
+
+`LocalDiskBackend` can place token stripes of each 256-token LMCache chunk on
+multiple filesystem paths. This is disabled by default. For two physical NVMe
+filesystems, set:
+
+```yaml
+chunk_size: 256
+local_disk: /data02/lmcache-raid0,/data03/lmcache-raid0
+extra_config:
+  local_disk_raid0_enabled: true
+  local_disk_raid0_stripe_tokens: 16
+  use_odirect: true
+  local_cpu.pinned_align_bytes: 4096
+```
+
+Supported stripe sizes are 16, 32, 64, 128, 256, and 512 tokens. Placement
+continues across LMCache chunk boundaries, so a 512-token stripe assigns two
+successive chunks to the same member. Both TP ranks use all configured paths;
+the existing `local_disk_path_sharding: by_gpu` behavior applies when the
+RAID0 switch is off. A failed member is removed from placement for new writes.
+Existing readable stripes stay in place; missing stripes can be recomputed and
+written to the remaining members. Missing stripes at the end of a request are
+also repaired when the recomputed chunk is stored. A failed member is not
+rejoined automatically.
+
+Run the isolated two-NVMe O_DIRECT storage smoke for all six sizes:
+
+```bash
+PYTHONPATH=./LMCache:./vllm .venv/bin/python \
+  LMCache/benchmarks/ssd_failure_recovery/smoke_local_disk_raid0.py
+```
+
+Run a bounded Qwen3-8B TP=2 recovery smoke for one size:
+
+```bash
+PYTHONPATH=./LMCache:./vllm .venv/bin/python \
+  Benchmark/Evaluation/TokenLength/scripts/smoke_raid0.py --stripe-tokens 16
+```
+
 This benchmark profiles vLLM V1 + LMCache V1 service degradation under local SSD read failures.
 It compares:
 

@@ -4,6 +4,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, Callable, List, Optional, Sequence
 import asyncio
+import errno
 import hashlib
 import json
 import os
@@ -31,6 +32,11 @@ from lmcache.v1.storage_backend.job_executor.pq_executor import (
 )
 from lmcache.v1.storage_backend.local_cpu_backend import LocalCPUBackend
 from lmcache.v1.storage_backend.path_sharder import PathSharder
+from lmcache.v1.storage_backend.raid0_stripes import (
+    SUPPORTED_STRIPE_TOKENS,
+    StripeFragment,
+    stripe_ranges,
+)
 
 if TYPE_CHECKING:
     # First Party
@@ -39,6 +45,7 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 
 _DEFAULT_THREAD_COUNT = 4
+_DiskTaskKey = CacheEngineKey | tuple[CacheEngineKey, int]
 
 
 # TODO(Jiayi): handle cases where cache is repetitvely prefetched.
@@ -47,7 +54,7 @@ class LocalDiskWorker:
         self, loop: asyncio.AbstractEventLoop, max_workers: int = _DEFAULT_THREAD_COUNT
     ) -> None:
         self.put_lock = threading.Lock()
-        self.put_tasks: List[CacheEngineKey] = []
+        self.put_tasks: List[_DiskTaskKey] = []
 
         self.prefetch_lock = threading.Lock()
         self.prefetch_tasks: dict[CacheEngineKey, Future] = {}
@@ -80,14 +87,14 @@ class LocalDiskWorker:
             **kwargs,
         )
 
-    def remove_put_task(self, key: CacheEngineKey):
+    def remove_put_task(self, key: _DiskTaskKey):
         with self.put_lock:
             if key in self.put_tasks:
                 self.put_tasks.remove(key)
             else:
                 logger.warning("Key %s not found in put tasks.", key)
 
-    def try_insert_put_task(self, key: CacheEngineKey) -> bool:
+    def try_insert_put_task(self, key: _DiskTaskKey) -> bool:
         """Register a put task unless the key is already active.
 
         Args:
@@ -103,7 +110,7 @@ class LocalDiskWorker:
             self.put_tasks.append(key)
             return True
 
-    def insert_put_task(self, key: CacheEngineKey):
+    def insert_put_task(self, key: _DiskTaskKey):
         with self.put_lock:
             self.put_tasks.append(key)
 
@@ -152,6 +159,22 @@ class LocalDiskBackend(StorageBackendInterface):
             create_dirs=True,
         )
         self.path: str = sharder.selected
+        extra = config.extra_config or {}
+        self.raid0_enabled = extra.get("local_disk_raid0_enabled", False) is True
+        self.raid0_stripe_tokens = int(extra.get("local_disk_raid0_stripe_tokens", 256))
+        self.raid0_paths = tuple(sharder.all_paths)
+        self._raid0_failed_members: set[int] = set()
+        self._raid0_lock = threading.Lock()
+        self._raid0_chunk_positions: dict[CacheEngineKey, int] = {}
+        if self.raid0_enabled:
+            if config.chunk_size != 256:
+                raise ValueError("RAID0 requires LMCache chunk_size=256")
+            if len(self.raid0_paths) < 2 or len(set(self.raid0_paths)) != len(
+                self.raid0_paths
+            ):
+                raise ValueError("RAID0 requires at least two distinct paths")
+            if self.raid0_stripe_tokens not in SUPPORTED_STRIPE_TOKENS:
+                raise ValueError("RAID0 stripe must be 16, 32, 64, 128, 256 or 512")
 
         logger.info(
             "Local disk cache path: %s (device %s, %d path(s) configured)",
@@ -167,6 +190,10 @@ class LocalDiskBackend(StorageBackendInterface):
         # Block size (for file system I/O)
         stat = os.statvfs(self.path)
         self.os_disk_bs = stat.f_bsize
+        if self.raid0_enabled and any(
+            os.statvfs(path).f_bsize != self.os_disk_bs for path in self.raid0_paths
+        ):
+            raise ValueError("RAID0 members must have the same filesystem block size")
         self.use_odirect = False
 
         if config.extra_config is not None:
@@ -194,9 +221,7 @@ class LocalDiskBackend(StorageBackendInterface):
             )
             if smoke_delay_ms:
                 if os.environ.get("VLLM_SERVER_DEV_MODE") != "1":
-                    raise ValueError(
-                        "ssd_failure_smoke_read_delay_ms is dev-mode only"
-                    )
+                    raise ValueError("ssd_failure_smoke_read_delay_ms is dev-mode only")
                 self._smoke_read_delay_s = smoke_delay_ms / 1000.0
 
         thread_count = config.get_extra_config_value(
@@ -251,6 +276,218 @@ class LocalDiskBackend(StorageBackendInterface):
         key: CacheEngineKey,
     ) -> str:
         return os.path.join(self.path, key.to_string().replace("/", "-") + ".pt")
+
+    def register_stripe_positions(
+        self, chunk_infos: Sequence[tuple[CacheEngineKey, int, int]]
+    ) -> None:
+        """Remember stable absolute token positions before storing chunks."""
+        if not getattr(self, "raid0_enabled", False):
+            return
+        with self._raid0_lock:
+            for key, start, _end in chunk_infos:
+                previous = self._raid0_chunk_positions.setdefault(key, start)
+                if previous != start:
+                    raise ValueError("one cache key has conflicting RAID0 positions")
+
+    def _raid0_active_members(self) -> tuple[int, ...]:
+        spec = self._load_fault_spec()
+        if spec.get("enabled"):
+            for member in spec.get("failed_member_indices", []):
+                self._mark_raid0_member_failed(int(member))
+        with self._raid0_lock:
+            return tuple(
+                index
+                for index in range(len(self.raid0_paths))
+                if index not in self._raid0_failed_members
+            )
+
+    def _mark_raid0_member_failed(self, member: int) -> None:
+        if not 0 <= member < len(self.raid0_paths):
+            raise ValueError(f"invalid RAID0 member {member}")
+        with self._raid0_lock:
+            if member not in self._raid0_failed_members:
+                self._raid0_failed_members.add(member)
+                logger.warning(
+                    "RAID0 member %d failed: %s", member, self.raid0_paths[member]
+                )
+
+    def _raid0_fragment_path(self, key: CacheEngineKey, member: int, start: int) -> str:
+        name = key.to_string().replace("/", "-")
+        return os.path.join(self.raid0_paths[member], f"{name}.stripe-{start:04d}.pt")
+
+    def _raid0_fragment_shape(
+        self, shape: torch.Size, fmt: MemoryFormat, start: int, end: int
+    ) -> torch.Size:
+        result = list(shape)
+        result[fmt.token_dim()] = end - start
+        return torch.Size(result)
+
+    def _raid0_fragments(
+        self, key: CacheEngineKey, obj: MemoryObj
+    ) -> tuple[StripeFragment, ...]:
+        if obj.metadata.fmt not in (MemoryFormat.KV_2LTD, MemoryFormat.KV_MLA_FMT):
+            raise ValueError("RAID0 token stripes require non-layerwise KV format")
+        with self._raid0_lock:
+            chunk_start = self._raid0_chunk_positions.get(key)
+        if chunk_start is None:
+            raise ValueError("RAID0 chunk position was not registered before put")
+        members = self._raid0_active_members()
+        if not members:
+            raise OSError(errno.ENODEV, "no healthy RAID0 members")
+        tokens = obj.get_num_tokens()
+        return tuple(
+            StripeFragment(
+                self._raid0_fragment_path(key, member, start), member, start, end
+            )
+            for start, end, member in stripe_ranges(
+                chunk_start, tokens, self.raid0_stripe_tokens, members
+            )
+        )
+
+    def _raid0_write_fragments(
+        self, key: CacheEngineKey, obj: MemoryObj, fragments: tuple[StripeFragment, ...]
+    ) -> None:
+        source = obj.tensor
+        assert source is not None
+        fmt = obj.metadata.fmt
+        assert fmt is not None
+        written: list[str] = []
+        attempted: str | None = None
+        try:
+            for fragment in fragments:
+                shape = self._raid0_fragment_shape(
+                    source.shape, fmt, fragment.start, fragment.end
+                )
+                part = self.local_cpu_backend.allocate(shape, source.dtype, fmt)
+                if part is None or part.tensor is None:
+                    raise MemoryError("RAID0 fragment staging allocation failed")
+                try:
+                    part.tensor.copy_(
+                        source.narrow(
+                            fmt.token_dim(),
+                            fragment.start,
+                            fragment.end - fragment.start,
+                        )
+                    )
+                    attempted = fragment.path
+                    self.write_file(part.byte_array, fragment.path)
+                    written.append(fragment.path)
+                finally:
+                    part.ref_count_down()
+        except Exception as exc:
+            if isinstance(exc, OSError) and exc.errno in (
+                errno.EIO,
+                errno.ENODEV,
+                errno.ENXIO,
+            ):
+                for fragment in fragments:
+                    if fragment.path not in written:
+                        self._mark_raid0_member_failed(fragment.member)
+                        break
+            for path in set(written + ([attempted] if attempted else [])):
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+            raise
+
+    def _raid0_read_fragment(
+        self, key: CacheEngineKey, meta: DiskCacheMetadata, fragment: StripeFragment
+    ) -> Optional[MemoryObj]:
+        if fragment.member not in self._raid0_active_members():
+            logger.info(
+                "SSD_BENCH_READ status=injected_failure bytes=0 seconds=0 "
+                "io_mode=%s member=%d key=%s",
+                "odirect" if self.use_odirect else "buffered",
+                fragment.member,
+                key,
+            )
+            return None
+        assert (
+            meta.shape is not None and meta.dtype is not None and meta.fmt is not None
+        )
+        shape = self._raid0_fragment_shape(
+            meta.shape, meta.fmt, fragment.start, fragment.end
+        )
+        part = self.local_cpu_backend.allocate(shape, meta.dtype, meta.fmt)
+        if part is None:
+            return None
+        if part.tensor is None:
+            part.ref_count_down()
+            return None
+        try:
+            if not self.read_file(key, part.byte_array, fragment.path):
+                part.ref_count_down()
+                return None
+            return part
+        except OSError as exc:
+            if exc.errno in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                self._mark_raid0_member_failed(fragment.member)
+            part.ref_count_down()
+            return None
+
+    def _raid0_load_chunk(
+        self, key: CacheEngineKey, meta: DiskCacheMetadata
+    ) -> Optional[MemoryObj]:
+        assert meta.stripe_fragments is not None
+        assert (
+            meta.shape is not None and meta.dtype is not None and meta.fmt is not None
+        )
+        full = self.local_cpu_backend.allocate(meta.shape, meta.dtype, meta.fmt)
+        if full is None:
+            return None
+        if full.tensor is None:
+            full.ref_count_down()
+            return None
+        success = False
+        try:
+            for fragment in meta.stripe_fragments:
+                part = self._raid0_read_fragment(key, meta, fragment)
+                if part is None or part.tensor is None:
+                    return None
+                try:
+                    full.tensor.narrow(
+                        meta.fmt.token_dim(),
+                        fragment.start,
+                        fragment.end - fragment.start,
+                    ).copy_(part.tensor)
+                finally:
+                    part.ref_count_down()
+            full.metadata.cached_positions = meta.cached_positions
+            success = True
+            return full
+        finally:
+            if not success:
+                full.ref_count_down()
+
+    def _raid0_read_clipped_fragment(
+        self,
+        key: CacheEngineKey,
+        meta: DiskCacheMetadata,
+        fragment: StripeFragment,
+        valid_end: int,
+    ) -> Optional[MemoryObj]:
+        full = self._raid0_read_fragment(key, meta, fragment)
+        if full is None:
+            return None
+        assert (
+            meta.shape is not None and meta.dtype is not None and meta.fmt is not None
+        )
+        shape = self._raid0_fragment_shape(
+            meta.shape, meta.fmt, fragment.start, valid_end
+        )
+        clipped = self.local_cpu_backend.allocate(shape, meta.dtype, meta.fmt)
+        try:
+            if clipped is None or clipped.tensor is None or full.tensor is None:
+                if clipped is not None:
+                    clipped.ref_count_down()
+                return None
+            clipped.tensor.copy_(
+                full.tensor.narrow(meta.fmt.token_dim(), 0, valid_end - fragment.start)
+            )
+            return clipped
+        finally:
+            full.ref_count_down()
 
     def contains(self, key: CacheEngineKey, pin: bool = False) -> bool:
         with self.disk_lock:
@@ -338,7 +575,24 @@ class LocalDiskBackend(StorageBackendInterface):
             # )
             # res.result()
 
-            os.remove(path)
+            if meta.stripe_fragments is None:
+                os.remove(path)
+            else:
+                with self._raid0_lock:
+                    self._raid0_chunk_positions.pop(key, None)
+                for fragment in meta.stripe_fragments:
+                    try:
+                        os.remove(fragment.path)
+                    except FileNotFoundError:
+                        pass
+                    except OSError as exc:
+                        if exc.errno not in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                            raise
+                        logger.warning(
+                            "Could not delete stripe on failed member %d: %s",
+                            fragment.member,
+                            fragment.path,
+                        )
 
             if force:
                 self.cache_policy.update_on_force_evict(key)
@@ -360,8 +614,9 @@ class LocalDiskBackend(StorageBackendInterface):
         dtype: torch.dtype,
         fmt: MemoryFormat,
         cached_positions: Optional[torch.Tensor] = None,
+        stripe_fragments: Optional[tuple[StripeFragment, ...]] = None,
     ) -> None:
-        path = self._key_to_path(key)
+        path = stripe_fragments[0].path if stripe_fragments else self._key_to_path(key)
 
         has_stored = False
         with self.disk_lock:
@@ -371,7 +626,14 @@ class LocalDiskBackend(StorageBackendInterface):
                 has_stored = True
             else:
                 self.dict[key] = DiskCacheMetadata(
-                    path, size, shape, dtype, cached_positions, fmt, 0
+                    path,
+                    size,
+                    shape,
+                    dtype,
+                    cached_positions,
+                    fmt,
+                    0,
+                    stripe_fragments=stripe_fragments,
                 )
 
         # Push kv admit msg with batching
@@ -401,9 +663,13 @@ class LocalDiskBackend(StorageBackendInterface):
         assert memory_obj.tensor is not None
 
         with self.disk_lock:
-            if key in self.dict:
+            existing = self.dict.get(key)
+            if existing is not None:
                 self.cache_policy.update_on_hit(key, self.dict)
-                return None
+        if existing is not None:
+            if getattr(self, "raid0_enabled", False):
+                self._raid0_repair_missing_from_store(key, memory_obj, existing)
+            return None
 
         # TODO(Jiayi): Fragmentation is not considered here.
         required_size = memory_obj.get_physical_size()
@@ -487,6 +753,48 @@ class LocalDiskBackend(StorageBackendInterface):
             self.loop,
         )
 
+    def _raid0_repair_missing_from_store(
+        self, key: CacheEngineKey, memory_obj: MemoryObj, meta: DiskCacheMetadata
+    ) -> None:
+        """Use a recomputed chunk to repair missing terminal stripes."""
+        if meta.stripe_fragments is None or memory_obj.tensor is None:
+            return
+        fmt = memory_obj.metadata.fmt
+        assert fmt is not None
+        with self._raid0_lock:
+            chunk_start = self._raid0_chunk_positions.get(key)
+        if chunk_start is None:
+            return
+        active = self._raid0_active_members()
+        for fragment in meta.stripe_fragments:
+            if fragment.member in active and os.path.isfile(fragment.path):
+                continue
+            shape = self._raid0_fragment_shape(
+                memory_obj.tensor.shape, fmt, fragment.start, fragment.end
+            )
+            part = self.local_cpu_backend.allocate(shape, memory_obj.tensor.dtype, fmt)
+            if part is None or part.tensor is None:
+                if part is not None:
+                    part.ref_count_down()
+                logger.warning("Could not stage missing RAID0 stripe for %s", key)
+                continue
+            try:
+                part.tensor.copy_(
+                    memory_obj.tensor.narrow(
+                        fmt.token_dim(), fragment.start, fragment.end - fragment.start
+                    )
+                )
+                self.submit_repair_task(
+                    key,
+                    part,
+                    {
+                        "token_start": chunk_start + fragment.start,
+                        "token_end": chunk_start + fragment.end,
+                    },
+                )
+            finally:
+                part.ref_count_down()
+
     def submit_repair_task(
         self,
         key: CacheEngineKey,
@@ -505,18 +813,21 @@ class LocalDiskBackend(StorageBackendInterface):
         """
         assert memory_obj.tensor is not None
         context = repair_context or {}
+        stripe_repair = (
+            getattr(self, "raid0_enabled", False) and "token_start" in context
+        )
+        task_key = (key, context.get("token_start")) if stripe_repair else key
         with self.disk_lock:
             existing = self.dict.get(key)
-            if existing is not None and existing.repaired:
+            if existing is not None and existing.repaired and not stripe_repair:
                 return
-            if not self.disk_worker.try_insert_put_task(key):
+            if not self.disk_worker.try_insert_put_task(task_key):
                 return
 
         memory_obj.ref_count_up()
         tp_rank = (
             torch.distributed.get_rank()
-            if torch.distributed.is_available()
-            and torch.distributed.is_initialized()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
             else int(os.environ.get("LOCAL_RANK", "-1"))
         )
         logger.info(
@@ -572,9 +883,7 @@ class LocalDiskBackend(StorageBackendInterface):
     ) -> None:
         """Queue atomic replacement writes for reconstructed chunks."""
         contexts = repair_contexts or [{} for _ in keys]
-        for key, memory_obj, context in zip(
-            keys, memory_objs, contexts, strict=True
-        ):
+        for key, memory_obj, context in zip(keys, memory_objs, contexts, strict=True):
             self.submit_repair_task(key, memory_obj, context)
 
     def get_blocking(
@@ -603,6 +912,14 @@ class LocalDiskBackend(StorageBackendInterface):
             fmt = disk_meta.fmt
             assert dtype is not None
             assert shape is not None
+
+        if disk_meta.stripe_fragments is not None:
+            memory_obj = self._raid0_load_chunk(key, disk_meta)
+            if memory_obj is not None:
+                with self.disk_lock:
+                    if key in self.dict:
+                        self.cache_policy.update_on_hit(key, self.dict)
+            return memory_obj
 
         # Load is performed outside the lock: it can block for a non-trivial
         # amount of time (CPU staging pool allocation + memcpy from disk) and
@@ -641,6 +958,8 @@ class LocalDiskBackend(StorageBackendInterface):
         """
         if len(keys) <= 1:
             return [self.get_blocking(k) for k in keys]
+        if getattr(self, "raid0_enabled", False):
+            return list(self._read_thread_pool.map(self.get_blocking, keys))
 
         # --- 1. Batch metadata lookup (single lock acquisition) -----------
         with self.disk_lock:
@@ -683,6 +1002,19 @@ class LocalDiskBackend(StorageBackendInterface):
         with self.disk_lock:
             metas = [self.dict.get(key) for key in keys]
 
+        if getattr(self, "raid0_enabled", False):
+            futures: list[Future[Optional[MemoryObj]]] = []
+            for key, meta in zip(keys, metas, strict=True):
+                if meta is None:
+                    future: Future[Optional[MemoryObj]] = Future()
+                    future.set_result(None)
+                    futures.append(future)
+                else:
+                    futures.append(
+                        self._read_thread_pool.submit(self._raid0_load_chunk, key, meta)
+                    )
+            return futures
+
         futures: list[Future[Optional[MemoryObj]]] = []
         for key, meta in zip(keys, metas, strict=True):
             if meta is None:
@@ -707,6 +1039,49 @@ class LocalDiskBackend(StorageBackendInterface):
                 )
             )
         return futures
+
+    def submit_stripe_get_tasks(
+        self, chunks: Sequence[tuple[CacheEngineKey, int, int]]
+    ) -> tuple[
+        list[tuple[CacheEngineKey, int, int]], list[Future[Optional[MemoryObj]]]
+    ]:
+        """Schedule independently readable token stripes for ranged recovery."""
+        ranges: list[tuple[CacheEngineKey, int, int]] = []
+        futures: list[Future[Optional[MemoryObj]]] = []
+        with self.disk_lock:
+            metas = [self.dict.get(key) for key, _, _ in chunks]
+        for (key, chunk_start, chunk_end), meta in zip(chunks, metas, strict=True):
+            if meta is None or meta.stripe_fragments is None:
+                future: Future[Optional[MemoryObj]] = Future()
+                future.set_result(None)
+                ranges.append((key, chunk_start, chunk_end))
+                futures.append(future)
+                continue
+            for fragment in meta.stripe_fragments:
+                valid_end = chunk_end - chunk_start
+                if fragment.start >= valid_end:
+                    break
+                if fragment.end > valid_end:
+                    ranges.append((key, chunk_start + fragment.start, chunk_end))
+                    futures.append(
+                        self._read_thread_pool.submit(
+                            self._raid0_read_clipped_fragment,
+                            key,
+                            meta,
+                            fragment,
+                            valid_end,
+                        )
+                    )
+                    break
+                ranges.append(
+                    (key, chunk_start + fragment.start, chunk_start + fragment.end)
+                )
+                futures.append(
+                    self._read_thread_pool.submit(
+                        self._raid0_read_fragment, key, meta, fragment
+                    )
+                )
+        return ranges, futures
 
     def _load_chunk_into_memory(
         self,
@@ -755,6 +1130,21 @@ class LocalDiskBackend(StorageBackendInterface):
         keys: list[CacheEngineKey],
         transfer_spec: Any = None,
     ) -> list[MemoryObj]:
+        if getattr(self, "raid0_enabled", False):
+            futures = self.submit_get_tasks(keys)
+            loaded = await asyncio.gather(
+                *(asyncio.wrap_future(future) for future in futures)
+            )
+            result: list[MemoryObj] = []
+            with self.disk_lock:
+                for key, obj in zip(keys, loaded, strict=True):
+                    meta = self.dict.get(key)
+                    if meta is not None and meta.is_pinned:
+                        meta.unpin()
+                    if obj is not None:
+                        obj.pin()
+                        result.append(obj)
+            return result
         mem_objs: list[MemoryObj] = []
         paths: list[str] = []
 
@@ -848,13 +1238,33 @@ class LocalDiskBackend(StorageBackendInterface):
         assert kv_chunk is not None
         buffer = memory_obj.byte_array
         path = self._key_to_path(key)
+        fragments: Optional[tuple[StripeFragment, ...]] = None
 
         size = len(buffer)
+        # TODO(Jiayi): need to add ref count in disk memory object
+        try:
+            if getattr(self, "raid0_enabled", False):
+                while True:
+                    fragments = self._raid0_fragments(key, memory_obj)
+                    try:
+                        self._raid0_write_fragments(key, memory_obj, fragments)
+                        break
+                    except OSError as exc:
+                        if exc.errno not in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                            raise
+                        if not self._raid0_active_members():
+                            raise
+            else:
+                self.write_file(buffer, path)
+        except Exception:
+            memory_obj.ref_count_down()
+            self.disk_worker.remove_put_task(key)
+            if getattr(self, "raid0_enabled", False):
+                with self._raid0_lock:
+                    self._raid0_chunk_positions.pop(key, None)
+            raise
         self.usage += size
         self.stats_monitor.update_local_storage_usage(self.usage)
-
-        # TODO(Jiayi): need to add ref count in disk memory object
-        self.write_file(buffer, path)
 
         # ref count down here because there's a ref_count_up in
         # `submit_put_task` above.
@@ -869,7 +1279,15 @@ class LocalDiskBackend(StorageBackendInterface):
         cached_positions = memory_obj.metadata.cached_positions
         memory_obj.ref_count_down()
 
-        self.insert_key(key, size, shape, dtype, fmt, cached_positions=cached_positions)
+        self.insert_key(
+            key,
+            size,
+            shape,
+            dtype,
+            fmt,
+            cached_positions=cached_positions,
+            stripe_fragments=fragments,
+        )
 
         self.disk_worker.remove_put_task(key)
 
@@ -889,14 +1307,16 @@ class LocalDiskBackend(StorageBackendInterface):
         repair_context: dict[str, Any],
     ) -> None:
         """Atomically publish reconstructed KV and mark its metadata repaired."""
+        if getattr(self, "raid0_enabled", False) and "token_start" in repair_context:
+            self._raid0_repair_fragment(key, memory_obj, repair_context)
+            return
         buffer = memory_obj.byte_array
         final_path = self._key_to_path(key)
         temp_path = f"{final_path}.repair-{uuid.uuid4().hex}.tmp"
         status = "complete"
         tp_rank = (
             torch.distributed.get_rank()
-            if torch.distributed.is_available()
-            and torch.distributed.is_initialized()
+            if torch.distributed.is_available() and torch.distributed.is_initialized()
             else int(os.environ.get("LOCAL_RANK", "-1"))
         )
         try:
@@ -954,6 +1374,85 @@ class LocalDiskBackend(StorageBackendInterface):
                 time.monotonic(),
             )
 
+    def _raid0_repair_fragment(
+        self, key: CacheEngineKey, memory_obj: MemoryObj, context: dict[str, Any]
+    ) -> None:
+        """Replace one missing stripe on the current active member set."""
+        start = int(context["token_start"])
+        end = int(context["token_end"])
+        status = "complete"
+        temp_path: str | None = None
+        try:
+            with self._raid0_lock:
+                chunk_start = self._raid0_chunk_positions.get(key)
+            if chunk_start is None:
+                raise ValueError("missing RAID0 chunk position during repair")
+            relative_start = start - chunk_start
+            relative_end = end - chunk_start
+            with self.disk_lock:
+                old_meta = self.dict.get(key)
+            if old_meta is None or old_meta.stripe_fragments is None:
+                raise ValueError("missing RAID0 stripe metadata during repair")
+            old_fragment = next(
+                (
+                    fragment
+                    for fragment in old_meta.stripe_fragments
+                    if fragment.start == relative_start and fragment.end == relative_end
+                ),
+                None,
+            )
+            if old_fragment is None:
+                raise ValueError("repair range does not match a stored stripe")
+            members = self._raid0_active_members()
+            if not members:
+                raise OSError(errno.ENODEV, "no healthy RAID0 members")
+            member = members[(start // self.raid0_stripe_tokens) % len(members)]
+            path = self._raid0_fragment_path(key, member, relative_start)
+            temp_path = f"{path}.repair-{uuid.uuid4().hex}.tmp"
+            self.write_file(memory_obj.byte_array, temp_path)
+            os.replace(temp_path, path)
+            replacement = StripeFragment(path, member, relative_start, relative_end)
+            with self.disk_lock:
+                current = self.dict.get(key)
+                if current is None or current.stripe_fragments is None:
+                    raise RuntimeError("RAID0 metadata disappeared during repair")
+                current.stripe_fragments = tuple(
+                    replacement if item.start == relative_start else item
+                    for item in current.stripe_fragments
+                )
+                current.path = current.stripe_fragments[0].path
+                current.repaired = True
+                current.generation += 1
+            if old_fragment.path != path:
+                try:
+                    os.remove(old_fragment.path)
+                except FileNotFoundError:
+                    pass
+                except OSError as exc:
+                    if exc.errno not in (errno.EIO, errno.ENODEV, errno.ENXIO):
+                        raise
+        except Exception:
+            status = "failed"
+            logger.exception("Failed to repair RAID0 stripe for %s", key)
+            if temp_path is not None:
+                try:
+                    os.remove(temp_path)
+                except FileNotFoundError:
+                    pass
+        finally:
+            memory_obj.ref_count_down()
+            self.disk_worker.remove_put_task((key, start))
+            logger.info(
+                "SSD_REPAIR_STORE status=%s request_id=%s execution_id=%s "
+                "token_start=%s token_end=%s key=%s",
+                status,
+                context.get("request_id"),
+                context.get("execution_id"),
+                start,
+                end,
+                key,
+            )
+
     @_lmcache_nvtx_annotate
     def batched_async_load_bytes_from_disk(
         self,
@@ -1001,6 +1500,12 @@ class LocalDiskBackend(StorageBackendInterface):
         """
         Load bytearray from disk.
         """
+
+        if getattr(self, "raid0_enabled", False):
+            with self.disk_lock:
+                meta = self.dict.get(key)
+            if meta is not None and meta.stripe_fragments is not None:
+                return self._raid0_load_chunk(key, meta)
 
         memory_obj = self.local_cpu_backend.allocate(shape, dtype, fmt)
         assert memory_obj is not None, "Memory allocation failed during disk load."
@@ -1166,7 +1671,7 @@ class LocalDiskBackend(StorageBackendInterface):
             else int(os.environ.get("LOCAL_RANK", "-1"))
         )
         io_mode = "odirect" if self.use_odirect else "buffered"
-        if self._smoke_read_delay_s:
+        if getattr(self, "_smoke_read_delay_s", 0.0):
             time.sleep(self._smoke_read_delay_s)
         if self._should_inject_read_failure(key):
             logger.warning("Injected SSD read failure for key %s", key)
@@ -1199,7 +1704,7 @@ class LocalDiskBackend(StorageBackendInterface):
                     bytes_read = fdo.readinto(buffer)
         except FileNotFoundError:
             logger.warning("File not found on disk: %s", path)
-            if self.dict.get(key, None):
+            if not getattr(self, "raid0_enabled", False) and self.dict.get(key, None):
                 self.dict.pop(key)
             return False
         except OSError:
@@ -1214,8 +1719,7 @@ class LocalDiskBackend(StorageBackendInterface):
 
         if bytes_read != size:
             raise OSError(
-                f"short {io_mode} read for {path}: expected {size}, "
-                f"read {bytes_read}"
+                f"short {io_mode} read for {path}: expected {size}, read {bytes_read}"
             )
 
         with self.disk_lock:

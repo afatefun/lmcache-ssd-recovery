@@ -61,6 +61,7 @@ from lmcache.v1.metadata import LMCacheMetadata
 from lmcache.v1.range_load_pipeline import KVRangeLoadPipeline, RangeChunk
 from lmcache.v1.pin_monitor import PinMonitor
 from lmcache.v1.platform import current_device_spec
+from lmcache.v1.storage_backend.local_disk_backend import LocalDiskBackend
 from lmcache.v1.storage_backend.storage_manager import StorageManager
 from lmcache.v1.system_detection import NUMADetector, NUMAMapping
 from lmcache.v1.token_database import (
@@ -287,16 +288,22 @@ class LMCacheEngine:
             raise NotImplementedError(
                 "pipelined retrieval currently requires every chunk on LocalDiskBackend"
             )
-        keys = [key for key, _start, _end, _location in located]
-        futures = self.storage_manager.submit_batched_get(keys, "LocalDiskBackend")
+        disk_backend = self.storage_manager.storage_backends["LocalDiskBackend"]
+        if isinstance(disk_backend, LocalDiskBackend) and disk_backend.raid0_enabled:
+            ranges, futures = disk_backend.submit_stripe_get_tasks(
+                [(key, start, end) for key, start, end, _location in located]
+            )
+        else:
+            keys = [key for key, _start, _end, _location in located]
+            futures = self.storage_manager.submit_batched_get(keys, "LocalDiskBackend")
+            ranges = [(key, start, end) for key, start, end, _location in located]
         pipeline_id = request_id
         transfer_kwargs = dict(kwargs)
         pipeline = KVRangeLoadPipeline(
             request_id=request_id,
             pipeline_id=pipeline_id,
             chunks=[
-                RangeChunk(key=key, start=start, end=end)
-                for key, start, end, _location in located
+                RangeChunk(key=key, start=start, end=end) for key, start, end in ranges
             ],
             futures=futures,
             gpu_connector=self.gpu_connector,
@@ -350,9 +357,7 @@ class LMCacheEngine:
             or self.gpu_connector is None
         ):
             raise RuntimeError(f"Range-load pipeline is unavailable for {request_id}")
-        chunks_by_range = {
-            (chunk.start, chunk.end): chunk for chunk in pipeline.chunks
-        }
+        chunks_by_range = {(chunk.start, chunk.end): chunk for chunk in pipeline.chunks}
         try:
             chunks = [chunks_by_range[value] for value in ranges]
         except KeyError as exc:
@@ -367,9 +372,7 @@ class LMCacheEngine:
             memory_obj = self.storage_manager.allocate(
                 self.metadata.get_shapes(num_tokens),
                 self.metadata.get_dtypes(),
-                busy_loop=self.config.get_extra_config_value(
-                    "force_store_wait", False
-                ),
+                busy_loop=self.config.get_extra_config_value("force_store_wait", False),
                 fmt=self.fmt,
             )
             if memory_obj is None:
@@ -721,6 +724,10 @@ class LMCacheEngine:
 
         with store_stats.profile_put():
             transfer_spec = kwargs.get("transfer_spec", None)
+            self.storage_manager.register_stripe_positions(
+                list(zip(keys, starts, ends, strict=True)),
+                [self.store_location] if self.store_location else None,
+            )
             # TODO: we implicitly rely on batched_put to call ref_count_down
             # this management should be done in a cleaner way
             self.storage_manager.batched_put(

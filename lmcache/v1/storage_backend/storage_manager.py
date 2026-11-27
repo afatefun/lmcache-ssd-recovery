@@ -1109,6 +1109,20 @@ class StorageManager:
             register = getattr(backend, "register_fault_request_chunks", None)
             if callable(register):
                 register(assignments)
+        self.register_stripe_positions(chunk_infos, search_range)
+
+    def register_stripe_positions(
+        self,
+        chunk_infos: List[Tuple[CacheEngineKey, int, int]],
+        search_range: Optional[List[str]] = None,
+    ) -> None:
+        """Pass absolute token positions to backends that place physical stripes."""
+        for _backend_name, backend in self.get_active_storage_backends(
+            search_range=search_range
+        ):
+            register_positions = getattr(backend, "register_stripe_positions", None)
+            if callable(register_positions):
+                register_positions(chunk_infos)
 
     def get_block_mapping(
         self, chunk_infos: List[Tuple[CacheEngineKey, int, int]]

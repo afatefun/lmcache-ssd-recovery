@@ -38,6 +38,7 @@ from lmcache.logging import init_logger
 if TYPE_CHECKING:
     # First Party
     from lmcache.v1.memory_management import MemoryFormat
+    from lmcache.v1.storage_backend.raid0_stripes import StripeFragment
 
 logger = init_logger(__name__)
 
@@ -315,6 +316,7 @@ class DiskCacheMetadata:
     pin_count: int = 0
     repaired: bool = False
     generation: int = 0
+    stripe_fragments: Optional[tuple[StripeFragment, ...]] = None
 
     def pin(self) -> bool:
         self.pin_count += 1
