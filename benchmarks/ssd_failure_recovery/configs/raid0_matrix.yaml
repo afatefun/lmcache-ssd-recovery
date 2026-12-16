@@ -1,0 +1,11 @@
+# One-server configuration for the normal/full/two-stage RAID0 matrix.
+chunk_size: 256
+local_cpu: true
+max_local_cpu_size: 8.0
+local_disk: /tmp/lmcache-ssd-failure-bench
+max_local_disk_size: 32.0
+store_location: LocalDiskBackend
+retrieve_locations: [LocalDiskBackend]
+enable_kv_hole_recovery: true
+extra_config:
+  ssd_failure_fault_spec_path: /tmp/lmcache-ssd-failure-bench/fault_spec.json
